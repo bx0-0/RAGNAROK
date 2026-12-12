@@ -16,7 +16,8 @@ from src.models.tts import SpeechRequest
 from src.gc import ModelGC
 from src.tts import get_engine_class, available_engines
 from src.logging import log_request_start, log_request, logger
-from src.config import TTS_ENABLED, TTS_MAX_CHARS
+from src.config import TTS_ENABLED, TTS_MAX_CHARS, TTS_MIN_GPU_FREE_GB
+from src.utils.gpu import ensure_free_vram, InsufficientVRAMError
 
 router = APIRouter(prefix='/v1/audio')
 _gc = None  # set lazily — ModelGC singleton is created in server lifespan
@@ -88,6 +89,18 @@ async def speech(request: SpeechRequest, req: Request):
             status_code=HTTPStatus.NOT_IMPLEMENTED,
             media_type='text/plain',
         )
+
+    # ── GPU memory guard for GPU engines ─────────────────────────────
+    if eng.device == 'cuda':
+        try:
+            await ensure_free_vram(TTS_MIN_GPU_FREE_GB, _get_gc())
+        except InsufficientVRAMError as exc:
+            return Response(
+                content=f'GPU memory insufficient ({exc.free_gb:.2f} GB free < {exc.required_gb} GB). '
+                       f'Unload large models or increase VRAM.',
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                media_type='text/plain',
+            )
 
     # Build kwargs passed to engine.synthesize()
     kwargs = {

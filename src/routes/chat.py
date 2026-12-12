@@ -5,26 +5,25 @@ import time
 
 import orjson
 from fastapi import APIRouter, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, JSONResponse
 
 from src.config import (
     MODEL_NAME,
     KEEP_ALIVE,
-    OLLAMA_BASE_URL,
     MAX_STREAM_SECONDS,
-    _OLLAMA_OPTS,
+    model_opts,
     _MODEL_LIST,
 )
 from src.state import _get_state
 from src.logging import log_request_start, log_request, logger
-from src.utils import (
+from src.utils.helpers import (
     convert_messages_to_ollama,
     format_tool_calls_openai,
-    _read_body,
-    _fast_id,
+    read_body,
+    fast_id,
 )
-from src.errors import _RATE_LIMIT_RESPONSE, _BAD_JSON_RESPONSE
-from src.models.chat import ChatCompletionRequest
+from src.errors import _RATE_LIMIT_RESPONSE, _BAD_JSON_RESPONSE, is_repairable_error, build_repair_available_response
+from src.models.chat import ChatCompletionRequest, build_chat_kwargs
 from src.streaming import handle_stream
 
 router = APIRouter()
@@ -48,10 +47,8 @@ async def openai_completions(request: Request):
             media_type="application/json",
         )
 
-    request_id = _fast_id()
+    request_id = fast_id()
     start_time = time.monotonic()
-
-    await log_request_start(request_id, "POST", "/v1/chat/completions")
 
     # Atomic semaphore — reject immediately if busy
     try:
@@ -63,7 +60,7 @@ async def openai_completions(request: Request):
 
     # ── Parse + validate via Pydantic model ──
     try:
-        raw = orjson.loads(await _read_body(request))
+        raw = orjson.loads(await read_body(request))
         chat_req = ChatCompletionRequest(**raw)
     except Exception:
         state.semaphore.release()
@@ -75,6 +72,11 @@ async def openai_completions(request: Request):
         active_model = chat_req.model
     else:
         active_model = MODEL_NAME
+
+    # ── Apply repair mapping (client keeps sending original name) ──
+    repairs = getattr(state, "repairs", None)
+    if repairs is not None:
+        active_model = repairs.resolve(active_model)
 
     msg_count = len(chat_req.messages)
     total_chars = sum(
@@ -89,7 +91,14 @@ async def openai_completions(request: Request):
         has_tools=bool(chat_req.tools),
     )
 
-    ollama_payload_dict = chat_req.to_ollama_payload(active_model, KEEP_ALIVE, dict(_OLLAMA_OPTS), ollama_messages)
+    ollama_payload_dict = chat_req.to_ollama_payload(active_model, KEEP_ALIVE, model_opts(active_model), ollama_messages)
+
+    # Live log extra — include think level when set
+    think_val = ollama_payload_dict.get("think")
+    log_extra = f"Client={client_name} | Msgs={msg_count}"
+    if think_val is not None and think_val is not False:
+        log_extra += f" | Think={think_val}"
+    await log_request_start(request_id, "POST", "/v1/chat/completions", extra=log_extra)
 
     created = int(time.time())
     if not chat_req.stream:
@@ -111,7 +120,46 @@ async def openai_completions(request: Request):
             state.semaphore.release()
     else:
         return handle_stream(state, request_id, ollama_payload_dict, start_time, active_model,
-                            MAX_STREAM_SECONDS, OLLAMA_BASE_URL + "/api/chat")
+                            MAX_STREAM_SECONDS)
+
+
+@router.get("/v1/chat/completions/active")
+async def list_active_completions(request: Request):
+    """List in-flight streaming generations.
+
+    Read-only: returns one lightweight entry per active generation (no prompts,
+    completions, or headers). Each entry request_id is the same id accepted by
+    the stop endpoint POST /v1/chat/completions/{request_id}/stop, so you can
+    discover an active generation and stop it by id.
+    """
+    state = _get_state(request)
+    streams = state.list_active_streams()
+    return {
+        "object": "list",
+        "count": len(streams),
+        "data": streams,
+    }
+
+
+@router.post("/v1/chat/completions/{request_id}/stop")
+async def stop_generation(request: Request, request_id: str):
+    """Stop an in-flight streaming generation.
+
+    Cancels the generator driving task → generator catches CancelledError
+    → cancels Ollama pusher → pusher calls aclose() on the HTTP stream
+    → Ollama aborts generation → GPU freed.
+    Model stays loaded (keep_alive is unaffected).
+    """
+    state = _get_state(request)
+    found = await state.stop_stream(request_id)
+    if found:
+        await log_request(request_id, "POST", f"/v1/chat/completions/{request_id}/stop", 200, 0, 0, 0, "STOPPED")
+        return JSONResponse({"status": "stopped", "request_id": request_id})
+    else:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"message": f"No active stream with id {request_id}", "type": "not_found"}},
+        )
 
 
 async def _handle_non_stream(state, request_id, ollama_payload, start_time, created, active_model):
@@ -121,19 +169,9 @@ async def _handle_non_stream(state, request_id, ollama_payload, start_time, crea
     prompt_tokens = completion_tokens = 0
 
     try:
-        chat_kwargs = {
-            "model": ollama_payload["model"],
-            "messages": ollama_payload["messages"],
-            "stream": False,
-            "keep_alive": ollama_payload.get("keep_alive"),
-            "options": ollama_payload.get("options"),
-        }
-        if "tools" in ollama_payload:
-            chat_kwargs["tools"] = ollama_payload["tools"]
-        # NOTE: tool_choice not supported by ollama.AsyncClient.chat() in v0.4.x
-        # Model handles tool selection automatically when tools are present
-
-        response = await state.http_client.chat(**chat_kwargs)
+        response = await state.http_client.chat(
+            **build_chat_kwargs(ollama_payload, stream=False)
+        )
 
         msg = response.message
         if msg.content:
@@ -154,14 +192,13 @@ async def _handle_non_stream(state, request_id, ollama_payload, start_time, crea
         elapsed = round(time.monotonic() - start_time, 2)
         logger.error(f"[{request_id}] Non-stream error: {e}")
         await log_request(request_id, "POST", "/v1/chat/completions", 500, elapsed, 0, 0, f"ERR:{str(e)[:40]}")
+        if is_repairable_error(str(e)):
+            return build_repair_available_response(str(e))
         return Response(
             status_code=500,
             content=orjson.dumps({
-                "error": {
-                    "message": "Upstream Ollama error",
-                    "type": "server_error",
-                    "detail": str(e)[:120],
-                }
+                "error": {"message": "Upstream Ollama error", "type": "server_error",
+                          "detail": str(e)[:120]}
             }),
             media_type="application/json",
         )

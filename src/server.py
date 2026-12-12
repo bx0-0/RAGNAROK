@@ -8,12 +8,13 @@ import ollama
 import uvloop
 import uvicorn
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.config import (
     MODEL_NAME,
     MAX_CONCURRENT,
-    NUM_CTX,
+    MODEL_NUM_CTX,
     OLLAMA_BASE_URL,
     PORT,
     _MODEL_LIST,
@@ -31,6 +32,9 @@ from src.config import (
 from src.state import GatewayState, _warmup
 from src.gc import ModelGC
 from src.routes import register_routers
+from src.model_manager import ModelManager
+from src.repair_manager import RepairManager
+from src.routes.models import repair_validation_error
 from src.logging import logger, _open_log_fh, _log_fh as _gw_log_fh
 
 
@@ -49,6 +53,16 @@ async def lifespan(app: FastAPI):
     )
     state.warmup_task = asyncio.create_task(_warmup(state))
 
+    # Centralized model lifecycle + explicit repair (user-driven).
+    state.models = ModelManager(state.http_client)
+    state.repairs = RepairManager(state.models)
+
+    # Rebuild any prior repair mappings from Ollama's stored metadata so a
+    # successful repair stays reachable after a restart (best-effort, non-fatal).
+    _n = await state.repairs.reconstruct_from_ollama()
+    if _n:
+        logger.info(f"Restored {_n} repair mapping(s) from Ollama.")
+
     app.state.gw = state
     _open_log_fh()
 
@@ -66,7 +80,7 @@ async def lifespan(app: FastAPI):
         f"  \033[0;90mDefault:\033[0m   {MODEL_NAME}\n"
         f"  \033[0;90mPort:\033[0m      {PORT}\n"
         f"  \033[0;90mConcurrent:\033[0m {MAX_CONCURRENT}\n"
-        f"  \033[0;90mContext:\033[0m   {NUM_CTX}\n"
+        f"  \033[0;90mContext:\033[0m   {MODEL_NUM_CTX}\n"
         f"  \033[0;90mTTS enabled:\033[0m {TTS_ENABLED}\n"
         f"  \033[0;90mGC timeout:\033[0m  {GC_IDLE_TIMEOUT:.0f}s\n"
         f"{'='*60}\n"
@@ -99,6 +113,9 @@ app.add_middleware(
 )
 
 register_routers(app)
+# The repair endpoint is the only route with a Pydantic body; keep its
+# validation errors in RAGNAROK's 400 error shape (FastAPI default is 422).
+app.exception_handlers[RequestValidationError] = repair_validation_error
 
 
 def run_server():
