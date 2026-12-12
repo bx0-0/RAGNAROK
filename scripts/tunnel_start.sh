@@ -1,69 +1,80 @@
 #!/bin/bash
 #
-# Start Cloudflare tunnel with retry logic for 429 rate limits.
+# Start a tunnel (trycloudflare | pinggy | bore | localhost) with an
+# optional fallback chain.
 # Requires: PORT, URL_FILE, TUNNEL_LOG_FILE env vars.
 #
-
-source "$(dirname "$(readlink -f "$0")")/tunnel_common.sh"
-
-# ── Start tunnel (handles 429 backoff via _launch_cloudflared) ──
-start_tunnel() {
-    echo "$(_launch_cloudflared)"
-}
-
-# ── Wait for URL to appear in tunnel logs ──
-wait_for_tunnel_url() {
-    local timeout="${1:-60}"
-    _wait_for_tunnel_url "$timeout"
-}
-
-# ── Verify tunnel endpoint is reachable ──
-verify_tunnel_endpoint() {
-    local url="$1"
-    _verify_tunnel_endpoint "$url"
-}
-
-# ── Full retry: kill old tunnel, relaunch, extract URL, verify.
+#   TUNNEL      comma list in try-order, e.g. "pinggy,bore,trycloudflare"
+#               (default: trycloudflare — unchanged behaviour)
+#   ALL_TUNNELS true  = if a tunnel fails its health check, kill it and
+#                       try the next one in the list
+#               false = only the first tunnel, fail loudly (default)
 #
-# FIX: Use tab as delimiter so colons in https:// URLs don't break parsing.
-#      Callers do: read -r new_pid new_url <<< "$(retry_tunnel_full $old_pid)"
-# ──
-retry_tunnel_full() {
-    local port="${PORT:-8000}"
 
-    kill "$1" 2>/dev/null || true
-    pkill -9 -f cloudflared 2>/dev/null || true
-    sleep 3
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tunnel_common.sh"
 
-    _exec_cloudflared "$port"
-    local new_pid=$!
-    sleep 5
-
-    local new_url=""
-    for _ in $(seq 1 15); do
-        new_url=$(_extract_url_from_logs)
-        if [ -n "$new_url" ]; then break; fi
-        sleep 2
-    done
-
-    if [ -z "$new_url" ]; then
-        echo "" >&2
-        echo "  ❌ Could not get new URL on retry" >&2
-        cat "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -10 >&2
-        exit 1
+# ── Try ONE tunnel type: launch, wait for URL, verify /v1/models ──
+# On success sets TUNNEL_PID, PUBLIC_URL, ACTIVE_TUNNEL; returns 0.
+# On failure kills the process and returns 1.
+try_one_tunnel() {
+    local type="$1"
+    echo -ne "  ├─ Starting ${type} tunnel" >&2
+    if ! _exec_tunnel_type "$type"; then
+        echo " ❌" >&2
+        return 1
     fi
-
-    _write_url_file "$new_url"
-    echo -ne "  ├─ Testing retry tunnel" >&2
-    if ! _verify_tunnel_endpoint "$new_url"; then
-        echo "" >&2
-        echo "  ❌ Retry also failed. Tunnel may be blocked." >&2
-        cat "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -10 >&2
-        kill "$new_pid" 2>/dev/null || true
-        exit 1
+    local pid="$TUNNEL_CHILD_PID"
+    local url
+    url=$(_wait_for_tunnel_url_type "$type" "$pid" 60) || url=""
+    if [ -z "$url" ]; then
+        echo " ❌ (no URL)" >&2
+        tail -5 "${TUNNEL_LOG_FILE}" 2>/dev/null >&2 || true
+        _kill_tunnel_pid "$pid"
+        return 1
+    fi
+    echo -ne "  ├─ Verifying ${type} endpoint" >&2
+    sleep 2
+    if ! _verify_tunnel_endpoint "$url" 15; then
+        echo " ❌ (health check failed)" >&2
+        _kill_tunnel_pid "$pid"
+        return 1
     fi
     echo " ✅" >&2
-
-    # Tab delimiter — safe for URLs containing colons
-    printf "%s\t%s" "$new_pid" "$new_url"
+    TUNNEL_PID="$pid"
+    PUBLIC_URL="$url"
+    ACTIVE_TUNNEL="$type"
+    export TUNNEL_PID PUBLIC_URL ACTIVE_TUNNEL
+    return 0
 }
+
+# ── Start tunnels honouring TUNNEL list + ALL_TUNNELS ──
+start_tunnels() {
+    local list_raw="${TUNNEL:-trycloudflare}"
+    local all="${ALL_TUNNELS:-false}"
+    local names
+    names=$(_parse_tunnel_list "$list_raw") || return 1
+
+    local first=1 type
+    for type in $names; do
+        if [ "$first" -eq 0 ] && [ "$all" != "true" ] && [ "$all" != "True" ]; then
+            break
+        fi
+        first=0
+        if try_one_tunnel "$type"; then
+            return 0
+        fi
+        if [ "$all" = "true" ] || [ "$all" = "True" ]; then
+            echo "  ├─ ${type} failed, trying next tunnel..." >&2
+        fi
+    done
+    echo "❌ No tunnel could be established (tried: ${list_raw}, all_tunnels=${all})" >&2
+    return 1
+}
+
+# ── Back-compat wrappers (old names) ──
+start_tunnel() {
+    _exec_tunnel_type "${ACTIVE_TUNNEL:-trycloudflare}"
+    echo "$TUNNEL_CHILD_PID"
+}
+wait_for_tunnel_url() { _wait_for_tunnel_url "${1:-60}"; }
+verify_tunnel_endpoint() { _verify_tunnel_endpoint "$1"; }

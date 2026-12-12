@@ -68,8 +68,134 @@ _wait_for_tunnel_url() {
 
 # ── Extract URL from cloudflared log file ──
 _extract_url_from_logs() {
-    grep -oP 'https://[a-zA-Z0-9_\-]+\.trycloudflare\.com' \
-        "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -1 || true
+    _extract_url_for_type "${ACTIVE_TUNNEL:-trycloudflare}"
+}
+
+# ── Normalize a tunnel name (aliases -> canonical) ──
+# trycloudflare | pinggy | bore | localhost (localhost.run)
+_normalize_tunnel_name() {
+    case "$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+        trycloudflare|cloudflare|cf) echo "trycloudflare" ;;
+        pinggy) echo "pinggy" ;;
+        bore) echo "bore" ;;
+        localhost|localhost.run|localhostrun|lhr) echo "localhost" ;;
+        *) echo "" ;;
+    esac
+}
+
+# ── Parse a comma list into normalized names, one per line ──
+# Returns 1 (and prints the bad name to stderr) on an unknown tunnel.
+_parse_tunnel_list() {
+    local raw="${1:-trycloudflare}" item name
+    local IFS=','
+    for item in $raw; do
+        name=$(_normalize_tunnel_name "$item")
+        if [ -z "$name" ]; then
+            echo "Unknown tunnel: $item (valid: trycloudflare, pinggy, bore, localhost)" >&2
+            return 1
+        fi
+        echo "$name"
+    done
+}
+
+# ── Extract the public URL for a tunnel type from its log ──
+_extract_url_for_type() {
+    case "$1" in
+        pinggy)
+            grep -oP 'https://[a-zA-Z0-9_\-\.]+\.free\.pinggy\.net' \
+                "${TUNNEL_LOG_FILE}" 2>/dev/null | head -1 || true ;;
+        localhost)
+            grep -oP 'https://[a-zA-Z0-9_\-]+\.app\.lhr\.life' \
+                "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -1 || true ;;
+        bore)
+            local hp
+            hp=$(grep -oP 'listening at \K[^[:space:]]+' \
+                "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -1 || true)
+            [ -n "$hp" ] && echo "http://${hp}" || true ;;
+        *)
+            grep -oP 'https://[a-zA-Z0-9_\-]+\.trycloudflare\.com' \
+                "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -1 || true ;;
+    esac
+}
+
+# ── Download bore binary if missing (like cloudflared in setup.sh) ──
+_ensure_bore() {
+    if [ -x "./bore" ]; then return 0; fi
+    echo "  ├─ Downloading bore..." >&2
+    local url="https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz"
+    if curl -fsSL "$url" -o /tmp/bore.tar.gz 2>/dev/null && tar -xzf /tmp/bore.tar.gz -C . bore 2>/dev/null; then
+        chmod +x ./bore
+        return 0
+    fi
+    echo "  ❌ Could not download bore" >&2
+    return 1
+}
+
+# ── Raw exec of one tunnel type; sets TUNNEL_CHILD_PID ──
+# NOTE: not run in a subshell, so $! is the real tunnel process.
+_exec_tunnel_type() {
+    local type="$1" port="${PORT:-8000}"
+    : > "${TUNNEL_LOG_FILE}"
+    case "$type" in
+        pinggy)
+            # No account. Free tunnels expire after 60 minutes and the
+            # URL changes on every reconnect (watchdog republishes it).
+            ssh -p 443 -T \
+                -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+                -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
+                -R "0:localhost:${port}" free.pinggy.io \
+                > "${TUNNEL_LOG_FILE}" 2>&1 &
+            ;;
+        localhost)
+            # localhost.run, no account (nokey). Needs outbound TCP 22.
+            ssh -T \
+                -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+                -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
+                -R "80:localhost:${port}" nokey@localhost.run \
+                > "${TUNNEL_LOG_FILE}" 2>&1 &
+            ;;
+        bore)
+            _ensure_bore || return 1
+            ./bore local "${port}" --to bore.pub \
+                > "${TUNNEL_LOG_FILE}" 2>&1 &
+            ;;
+        *)
+            _exec_cloudflared "$port"
+            ;;
+    esac
+    TUNNEL_CHILD_PID=$!
+}
+
+# ── Kill a tunnel process (and its children) ──
+_kill_tunnel_pid() {
+    local pid="$1"
+    [ -n "$pid" ] || return 0
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    kill "$pid" 2>/dev/null || true
+    sleep 1
+    kill -9 "$pid" 2>/dev/null || true
+}
+
+# ── Wait for URL of a given type; prints URL, 1 on timeout/death ──
+_wait_for_tunnel_url_type() {
+    local type="$1" pid="$2" timeout="${3:-60}" elapsed=0 found_url
+    while [ "$elapsed" -lt "$timeout" ]; do
+        found_url=$(_extract_url_for_type "$type")
+        if [ -n "$found_url" ]; then
+            _write_url_file "$found_url"
+            echo "$found_url"
+            return 0
+        fi
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            return 1
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+        printf "\033[0;36m.\033[0m" >&2
+    done
+    return 1
 }
 
 # ── Write URL to file ──
