@@ -4,7 +4,7 @@
 # Requires: PORT, MODEL_NAME from env.
 #
 
-source "$(dirname "$(readlink -f "$0")")/tunnel_common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tunnel_common.sh"
 
 check_server_ready() {
     local port="${PORT:-8000}"

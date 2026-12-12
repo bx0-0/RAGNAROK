@@ -22,6 +22,9 @@ source "$SCRIPT_DIR/tunnel_watchdog.sh"
 # ── Cleanup old tunnels ──
 echo "  ├─ Killing old tunnels..."
 pkill -f cloudflared 2>/dev/null || true
+pkill -f "free.pinggy.io" 2>/dev/null || true
+pkill -f "nokey@localhost.run" 2>/dev/null || true
+pkill -f "bore local" 2>/dev/null || true
 sleep 1
 
 rm -f "$URL_FILE"
@@ -35,38 +38,18 @@ show_model_status
 pkill -9 -f cloudflared 2>/dev/null || true
 sleep 3
 
-# ── Phase 3: Start tunnel + get URL ──
-echo -ne "  ├─ Starting Cloudflare tunnel"
-TUNNEL_PID=$(start_tunnel)
-
-PUBLIC_URL=$(wait_for_tunnel_url 60)
-if [ -z "$PUBLIC_URL" ]; then
+# ── Phase 3+4: Start tunnel(s) + verify ──
+# TUNNEL = comma list in try-order (default trycloudflare).
+# ALL_TUNNELS=true falls through the list on health-check failure.
+if ! start_tunnels; then
     echo ""
-    echo "❌ Failed to get tunnel URL within 60s"
     echo "   Log output:"
-    cat "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -20
-    kill $TUNNEL_PID 2>/dev/null || true
+    tail -20 "${TUNNEL_LOG_FILE}" 2>/dev/null || true
     exit 1
-fi
-echo " ✅"
-
-# ── Phase 4: Verify tunnel endpoint ──
-# Wait briefly for DNS propagation before first check
-sleep 2
-if ! verify_tunnel_endpoint "$PUBLIC_URL"; then
-    echo ""
-    echo "  ├─ Initial tunnel not ready, retrying..."
-
-    # FIX: Use tab delimiter instead of colon so https:// doesn't break parsing.
-    read -r new_pid new_url <<< "$(retry_tunnel_full "$TUNNEL_PID")"
-    TUNNEL_PID="$new_pid"
-    PUBLIC_URL="$new_url"
-else
-    echo " ✅"
 fi
 
 # ── Phase 5: Launch watchdog in background ──
-run_tunnel_watchdog "$TUNNEL_PID" &
+run_tunnel_watchdog "$TUNNEL_PID" "$ACTIVE_TUNNEL" &
 
 # ── Phase 6: Banner ──
 SEP=$(printf '=%.0s' $(seq 1 56))
@@ -91,6 +74,7 @@ echo -e "\033[0;36m\033[1m  Models\033[2m    \033[0;32m${DISPLAY_MODEL_NAMES}\03
 FIRST_SHORT=$(echo "$DISPLAY_MODEL_NAMES" | awk '{print $1}')
 echo -e "\033[0;36m\033[1m  Default\033[2m   \033[0;32m${FIRST_SHORT:-qwen3.5:9b}\033[0m"
 echo -e "\033[0;36m\033[1m  Port\033[2m      \033[1;37m${PORT:-8000}\033[0m"
+echo -e "\033[0;36m\033[1m  Tunnel\033[2m    \033[1;37m${ACTIVE_TUNNEL:-trycloudflare}\033[0m"
 
 # Hint if any HF model was used
 HF_MODEL_FOUND=0

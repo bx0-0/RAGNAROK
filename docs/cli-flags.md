@@ -33,6 +33,30 @@ All flags override `config/settings.env` values. Repeat `--model` to load multip
 | `--tts-variant <v>` | Inflect model size: `nano` (~16MB) or `micro` (~38MB) | `nano` |
 | `--gc-timeout <s>` | Seconds before an idle model is auto-evicted (0 = never) | `600` |
 
+## Tunnel
+
+| Flag | Description | Default |
+|---|---|---|
+| `--tunnel <list>` | Tunnel(s), comma list in try-order: `trycloudflare`, `pinggy`, `bore`, `localhost` (localhost.run) | `trycloudflare` |
+| `--all_tunnels <bool>` | If a tunnel fails its health check, kill it and try the next in the list | `false` |
+
+```bash
+# Default (unchanged): Cloudflare quick tunnel
+bash start.sh --model qwen3.6:35b
+
+# Pinggy only (no account; free tunnel expires after 60 min and the
+# URL changes on reconnect — the watchdog prints the new URL)
+bash start.sh --model qwen3.6:35b --tunnel pinggy
+
+# Fallback chain: try pinggy, then bore, then localhost, then Cloudflare
+bash start.sh --model qwen3.6:35b --tunnel pinggy,bore,localhost,trycloudflare --all_tunnels true
+```
+
+Notes: `bore` gives a plain `http://bore.pub:<random-port>` endpoint (no
+HTTPS). `localhost` (localhost.run) needs outbound TCP 22 and its free
+tier throttles large requests hard. With `--all_tunnels false` (default)
+only the first listed tunnel is tried and failure is loud.
+
 ## settings.env Reference
 
 Edit `config/settings.env` for persistent configuration. CLI flags take precedence:

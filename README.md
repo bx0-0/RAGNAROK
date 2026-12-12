@@ -78,6 +78,26 @@ curl -X POST https://YOUR-URL/v1/audio/speech \
   --output hello.wav
 ```
 
+### Tunnel options
+
+By default RAGNAROK exposes the API through a Cloudflare quick tunnel
+(`trycloudflare`). Other no-account tunnels can be selected with
+`--tunnel`, as a comma list in try-order:
+
+```bash
+# Pinggy only (free tunnel expires after 60 min; watchdog republishes
+# the new URL when it reconnects)
+!bash start.sh --model qwen3.6:35b --tunnel pinggy
+
+# Fallback chain — if one tunnel fails, try the next
+!bash start.sh --model qwen3.6:35b --tunnel pinggy,bore,localhost,trycloudflare --all_tunnels true
+```
+
+Valid tunnels: `trycloudflare` (default), `pinggy`, `bore`
+(`http://bore.pub:<port>`, no HTTPS), `localhost` (localhost.run,
+needs outbound TCP 22, free tier is slow on large requests).
+`--all_tunnels` defaults to `false`: only the first tunnel is tried.
+
 ---
 
 ## <img src="assets/written.png" width="50"> Examples

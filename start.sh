@@ -38,6 +38,8 @@ TTS_MAX_CHARS=5000
 # OmniVoice & Inflect param defaults live in src/models/tts.py (per-request)
 GC_IDLE_TIMEOUT=600
 GC_SWEEP_INTERVAL=60
+TUNNEL=trycloudflare
+ALL_TUNNELS=false
 
 if [ -f "$CONFIG_FILE" ]; then
     echo -e "${CYAN}📄 Loading config from $CONFIG_FILE${NC}"
@@ -72,6 +74,8 @@ while [[ $# -gt 0 ]]; do
         --tts-variant)    TTS_INFLECT_VARIANT="$2"; shift 2 ;;
         --tts-max-chars)  TTS_MAX_CHARS="$2"; shift 2 ;;
         --gc-timeout)     GC_IDLE_TIMEOUT="$2"; shift 2 ;;
+        --tunnel)         TUNNEL="$2"; shift 2 ;;
+        --all_tunnels|--all-tunnels) ALL_TUNNELS="$2"; shift 2 ;;
         --debug)          DEBUG_MODE=True; shift ;;
         --verbose-log)    VERBOSE_LOG="$2"; shift 2 ;;
         --help)
@@ -86,6 +90,10 @@ while [[ $# -gt 0 ]]; do
             echo "  --tts-variant <nano|micro>       Inflect variant (default: nano)"
             echo "  --tts-max-chars <n>             Max chars per TTS request (default: 5000)"
             echo "  --gc-timeout <seconds>           GC idle eviction timeout (default: 600)"
+            echo "  --tunnel <list>                  Tunnel(s), comma list in try-order:"
+            echo "                                   trycloudflare (default), pinggy, bore, localhost"
+            echo "                                   e.g. --tunnel pinggy,bore,trycloudflare"
+            echo "  --all_tunnels <true|false>       Try next tunnel if one fails (default: false)"
             exit 0
             ;;
         *) echo -e "${RED}Unknown option: $1${NC}"; exit 1 ;;
@@ -112,6 +120,7 @@ export MODEL_NAME FIRST_MODEL MAX_CONCURRENT NUM_CTX NUM_PREDICT NUM_BATCH
 export FLASH_ATTN NUM_GPU KEEP_ALIVE PORT DEBUG_MODE VERBOSE_LOG
 export TTS_ENABLED TTS_DEFAULT_ENGINE TTS_OMNIVOICE_DEVICE TTS_INFLECT_VARIANT TTS_MAX_CHARS
 export GC_IDLE_TIMEOUT GC_SWEEP_INTERVAL
+export TUNNEL ALL_TUNNELS
 export SERVER_LOG_FILE TUNNEL_LOG_FILE URL_FILE OLLAMA_PULL_LOG REQUEST_LOG_FILE
 
 clear
@@ -189,5 +198,5 @@ fi
 echo -e " ${GREEN}✅${NC}"
 
 # ─── Step 4 ───
-echo -e "${BOLD}${WHITE}[4/4]${NC} ${DIM}Creating Cloudflare tunnel...${NC}"
+echo -e "${BOLD}${WHITE}[4/4]${NC} ${DIM}Creating tunnel (${TUNNEL}, all_tunnels=${ALL_TUNNELS})...${NC}"
 bash "$SCRIPT_DIR/scripts/tunnel_orchestrate.sh"

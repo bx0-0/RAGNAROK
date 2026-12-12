@@ -7,7 +7,8 @@
 # Usage: run_tunnel_watchdog <tunnel_pid>
 #
 
-source "$(dirname "$(readlink -f "$0")")/tunnel_common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tunnel_common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tunnel_start.sh"
 
 # ── Print the RAGNAROK online banner ──
 print_ragnarok_banner() {
@@ -57,70 +58,88 @@ print_ragnarok_banner() {
 
 run_tunnel_watchdog() {
     local tunnel_pid="$1"
+    local active_type="${2:-${ACTIVE_TUNNEL:-trycloudflare}}"
     local port="${PORT:-8000}"
     local restart_count=0
+    local public_fails=0
+    local names
+    names=$(_parse_tunnel_list "${TUNNEL:-trycloudflare}") || names="trycloudflare"
 
     while true; do
+        sleep 15
+        # Dead process (e.g. Pinggy free 60-min expiry closes the ssh),
+        # or public URL stops answering while the process lingers.
+        local dead=0
         if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-            restart_count=$((restart_count + 1))
-            echo "⚠️  Tunnel died (restart #${restart_count}), checking backend..."
-
-            # ── Check backend is alive ──
-            local backend_up=0
-            for _ in $(seq 1 5); do
-                if curl -s -o /dev/null -w "%{http_code}" \
-                       "http://localhost:${port}/v1/models" 2>/dev/null | grep -q "200"; then
-                    backend_up=1
-                    break
-                fi
-                sleep 1
-            done
-
-            if [ "$backend_up" -eq 0 ]; then
-                echo "  ❌ Backend on port ${port} is DOWN. Not restarting tunnel."
-                echo "  Check: curl http://localhost:${port}/health"
-                cat "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -10
-                exit 1
-            fi
-
-            echo "  └─ Backend OK, dumping tunnel logs..."
-            cat "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -5
-
-            # ── Handle 429 backoff ──
-            if grep -q "429" "${TUNNEL_LOG_FILE}" 2>/dev/null; then
-                echo "  ⚠️  Cloudflare rate limited, waiting 30s..."
-                sleep 30
-            fi
-
-            sleep 5
-            pkill -9 -f cloudflared 2>/dev/null || true
-            sleep 2
-
-            # ── Restart via shared helper ──
-            _exec_cloudflared "$port"
-            tunnel_pid=$!
-            sleep 4
-
-            if kill -0 "$tunnel_pid" 2>/dev/null; then
-                local new_url=""
-                for _ in $(seq 1 15); do
-                    new_url=$(_extract_url_from_logs)
-                    if [ -n "$new_url" ]; then break; fi
-                    sleep 2
-                done
-
-                if [ -n "$new_url" ]; then
-                    _write_url_file "$new_url"
-                    print_ragnarok_banner "$new_url"
+            dead=1
+        else
+            local cur_url http_code
+            cur_url=$(cat "${URL_FILE}" 2>/dev/null || true)
+            if [ -n "$cur_url" ]; then
+                http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+                    --connect-timeout 5 --max-time 10 \
+                    "${cur_url}/v1/models" 2>/dev/null || true)
+                if [ "$http_code" = "200" ] || [ "$http_code" = "429" ]; then
+                    public_fails=0
                 else
-                    echo "  ✅ Tunnel restarted (URL extraction failed, check logs)"
+                    public_fails=$((public_fails + 1))
+                    [ "$public_fails" -ge 3 ] && dead=1
                 fi
-            else
-                echo "  ❌ Tunnel restart failed"
-                cat "${TUNNEL_LOG_FILE}" | tail -10
-                exit 1
             fi
         fi
-        sleep 15
+        [ "$dead" -eq 0 ] && continue
+
+        restart_count=$((restart_count + 1))
+        public_fails=0
+        echo "⚠️  Tunnel (${active_type}) died/expired (restart #${restart_count}), checking backend..."
+
+        local backend_up=0
+        for _ in $(seq 1 5); do
+            if curl -s -o /dev/null -w "%{http_code}" \
+                   "http://localhost:${port}/v1/models" 2>/dev/null | grep -q "200"; then
+                backend_up=1; break
+            fi
+            sleep 1
+        done
+        if [ "$backend_up" -eq 0 ]; then
+            echo "  ❌ Backend on port ${port} is DOWN. Not restarting tunnel."
+            echo "  Check: curl http://localhost:${port}/health"
+            tail -10 "${TUNNEL_LOG_FILE}" 2>/dev/null || true
+            exit 1
+        fi
+
+        if grep -q "429" "${TUNNEL_LOG_FILE}" 2>/dev/null; then
+            echo "  ⚠️  Rate limited (429), waiting 30s..."
+            sleep 30
+        fi
+        _kill_tunnel_pid "$tunnel_pid"
+        sleep 2
+
+        # Restart the same type first (Pinggy gets a NEW url — republish
+        # it loudly). With --all_tunnels true, fall through the list.
+        local order="$active_type"
+        if [ "${ALL_TUNNELS:-false}" = "true" ] || [ "${ALL_TUNNELS:-false}" = "True" ]; then
+            local t
+            for t in $names; do
+                [ "$t" != "$active_type" ] && order="$order $t"
+            done
+        fi
+        local restarted=0 type
+        for type in $order; do
+            if try_one_tunnel "$type"; then
+                tunnel_pid="$TUNNEL_PID"
+                active_type="$ACTIVE_TUNNEL"
+                echo ""
+                echo "  🔗 NEW TUNNEL URL (${active_type}): ${PUBLIC_URL}/v1"
+                print_ragnarok_banner "$PUBLIC_URL" "${MODEL_NAME:-}"
+                restarted=1
+                break
+            fi
+        done
+        if [ "$restarted" -eq 0 ]; then
+            echo "  ❌ Tunnel restart failed for: $order"
+            tail -10 "${TUNNEL_LOG_FILE}" 2>/dev/null || true
+            exit 1
+        fi
     done
 }
