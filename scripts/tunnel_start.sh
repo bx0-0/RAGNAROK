@@ -48,6 +48,7 @@ try_one_tunnel() {
     # lag far behind the printed URL; do not kill a live tunnel early.
     if ! _verify_tunnel_endpoint "$url" "${TUNNEL_VERIFY_ATTEMPTS:-45}" "$pid"; then
         echo " ❌ (health check failed)" >&2
+        _tunnel_origin_errors
         _kill_tunnel_pid "$pid"
         return 1
     fi
