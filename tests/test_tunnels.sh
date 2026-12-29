@@ -74,6 +74,49 @@ TUNNEL="trycloudflare" ALL_TUNNELS=false start_tunnels 2>/dev/null
 check "default trycloudflare still works" "trycloudflare" "$ACTIVE_TUNNEL"
 _kill_tunnel_pid "$TUNNEL_PID"
 
+# ── Quick-tunnel DNS retry: fresh hostname per attempt ──
+# A registered quick tunnel whose name never publishes (NXDOMAIN)
+# must be retried with a NEW tunnel up to 3 times before pinggy.
+CF_COUNT_FILE=/tmp/ragnarok-test-cf-count
+_exec_tunnel_type() {
+    : > "$TUNNEL_LOG_FILE"
+    case "$1" in
+        pinggy) echo "https://ok.free.pinggy.net" >> "$TUNNEL_LOG_FILE" ;;
+        *)  local n=$(( $(cat "$CF_COUNT_FILE") + 1 )); echo "$n" > "$CF_COUNT_FILE"
+            echo "https://name-${n}.trycloudflare.com" >> "$TUNNEL_LOG_FILE" ;;
+    esac
+    sleep 30 > /dev/null 2>&1 &
+    TUNNEL_CHILD_PID=$!
+}
+# First two Cloudflare names never publish, third one does.
+_verify_tunnel_endpoint() {
+    case "$1" in
+        *name-1*|*name-2*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+echo 0 > "$CF_COUNT_FILE"
+TUNNEL="trycloudflare" ALL_TUNNELS=false CLOUDFLARE_RETRY_DELAY=0 start_tunnels 2>/dev/null
+check "cloudflare retries fresh tunnels until DNS publishes" "trycloudflare" "$ACTIVE_TUNNEL"
+check "cloudflare used third hostname" "https://name-3.trycloudflare.com" "$PUBLIC_URL"
+check "cloudflare attempted 3 tunnels" "3" "$(cat "$CF_COUNT_FILE")"
+_kill_tunnel_pid "$TUNNEL_PID"
+# All Cloudflare attempts fail: pinggy fallback still wins.
+_verify_tunnel_endpoint() {
+    case "$1" in *trycloudflare*) return 1 ;; *) return 0 ;; esac
+}
+echo 0 > "$CF_COUNT_FILE"
+TUNNEL="trycloudflare" ALL_TUNNELS=false CLOUDFLARE_RETRY_DELAY=0 start_tunnels 2>/dev/null
+check "pinggy fallback after cloudflare retries exhausted" "pinggy" "$ACTIVE_TUNNEL"
+check "cloudflare exhausted exactly 3 attempts" "3" "$(cat "$CF_COUNT_FILE")"
+_kill_tunnel_pid "$TUNNEL_PID"
+# Attempts are configurable and clamped.
+_verify_tunnel_endpoint() { return 0; }
+echo 0 > "$CF_COUNT_FILE"
+TUNNEL="trycloudflare" ALL_TUNNELS=false CLOUDFLARE_TUNNEL_ATTEMPTS=1 CLOUDFLARE_RETRY_DELAY=0 start_tunnels 2>/dev/null
+check "CLOUDFLARE_TUNNEL_ATTEMPTS=1 means one tunnel" "1" "$(cat "$CF_COUNT_FILE")"
+_kill_tunnel_pid "$TUNNEL_PID"
+
 # ── Model status must never kill the launcher (set -e regression) ──
 # In strata mode no Ollama server runs, so `ollama ps` fails; the old
 # show_model_status propagated that failure and the cell stopped at
@@ -151,8 +194,10 @@ echo "Your quick Tunnel has been created!" > "$TUNNEL_LOG_FILE"
 _wait_for_tunnel_registration "$LIVE_PID" 2 >/dev/null 2>&1
 check "registration wait fails when never registered" "1" "$?"
 _kill_tunnel_pid "$LIVE_PID"
-grep -q 'TUNNEL_VERIFY_ATTEMPTS:-45' scripts/tunnel_start.sh
-check "tunnel start verifies patiently, not 15 tries" "0" "$?"
+grep -q 'CLOUDFLARE_VERIFY_ATTEMPTS:-20' scripts/tunnel_start.sh
+check "cloudflare attempts verify patiently per fresh tunnel" "0" "$?"
+grep -q 'CLOUDFLARE_TUNNEL_ATTEMPTS:-3' scripts/tunnel_start.sh
+check "cloudflare retries 3 fresh tunnels by default" "0" "$?"
 
 # ── Watchdog must not restart on internal DNS failure ──
 # Kaggle cannot resolve its own trycloudflare hostname (curl 000),
