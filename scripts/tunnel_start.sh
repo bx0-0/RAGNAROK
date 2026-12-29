@@ -34,6 +34,14 @@ try_one_tunnel() {
     fi
     echo "" >&2
     echo "  ├─ ${type} URL: ${url}" >&2
+    _tunnel_local_diagnostics
+    if [ "$type" = "trycloudflare" ]; then
+        echo -ne "  ├─ Waiting for cloudflared registration" >&2
+        if ! _wait_for_tunnel_registration "$pid"; then
+            _kill_tunnel_pid "$pid"
+            return 1
+        fi
+    fi
     echo -ne "  ├─ Verifying ${type} endpoint" >&2
     sleep 2
     # Patient verify (~90s+): trycloudflare DNS/edge propagation can
