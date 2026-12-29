@@ -32,6 +32,14 @@ echo "listening at bore.pub:54321" > "$TUNNEL_LOG_FILE"
 check "bore url" "http://bore.pub:54321" "$(_extract_url_for_type bore)"
 echo "https://pct-drums.trycloudflare.com" > "$TUNNEL_LOG_FILE"
 check "trycloudflare url" "https://pct-drums.trycloudflare.com" "$(_extract_url_for_type trycloudflare)"
+# Real cloudflared log shape: precheck lines first, then the boxed URL.
+cat > "$TUNNEL_LOG_FILE" <<'LOG'
+2026-12-29T14:08:07Z INF precheck component="DNS Resolution" status=pass target=region1.v2.argotunnel.com
+2026-12-29T14:08:08Z INF |  Your quick Tunnel has been created! Visit it at (it may take some time to be reachable):  |
+2026-12-29T14:08:08Z INF |  https://brave-otter-1234.trycloudflare.com                                            |
+2026-12-29T14:08:09Z INF Registered tunnel connection connIndex=0 protocol=quic
+LOG
+check "trycloudflare url from real log" "https://brave-otter-1234.trycloudflare.com" "$(_extract_url_for_type trycloudflare)"
 
 # ── Fallback chain with mocked tunnels ──
 # pinggy: URL appears but health check fails. bore: healthy.
@@ -55,7 +63,10 @@ check "fallback url" "http://bore.pub:54321" "$PUBLIC_URL"
 _kill_tunnel_pid "$TUNNEL_PID"
 
 TUNNEL="pinggy,bore" ALL_TUNNELS=false start_tunnels 2>/dev/null
-check "all_tunnels=false fails loudly, no fallback" "1" "$?"
+check "all_tunnels=false still falls back when primary dead" "bore" "$ACTIVE_TUNNEL"
+_kill_tunnel_pid "$TUNNEL_PID"
+TUNNEL="pinggy" ALL_TUNNELS=false TUNNEL_NO_FALLBACK=true start_tunnels 2>/dev/null
+check "TUNNEL_NO_FALLBACK=true fails loudly" "1" "$?"
 
 TUNNEL="trycloudflare" ALL_TUNNELS=false start_tunnels 2>/dev/null
 check "default trycloudflare still works" "trycloudflare" "$ACTIVE_TUNNEL"
@@ -110,6 +121,18 @@ case "$VERIFY_LOG" in *"530"*"1033"*) check "verify logs last status/body" "yes"
 sleep 0.1 & DEAD_PID=$!; wait "$DEAD_PID" 2>/dev/null
 _verify_tunnel_endpoint "https://x.trycloudflare.com" 10 "$DEAD_PID" >/dev/null 2>&1
 check "verify aborts if tunnel process died" "1" "$?"
+# curl 000 from inside Kaggle + registered tunnel = accept with warning
+cat > "$TUNNEL_LOG_FILE" <<'LOG'
+2026-12-29T14:08:08Z INF |  https://brave-otter-1234.trycloudflare.com  |
+2026-12-29T14:08:09Z INF Registered tunnel connection connIndex=0 protocol=quic
+LOG
+curl() { echo "curl: (6) Could not resolve host" >&2; printf '000'; return 6; }
+sleep 30 > /dev/null 2>&1 & LIVE_PID=$!
+VERIFY_LOG=$(_verify_tunnel_endpoint "https://brave-otter-1234.trycloudflare.com" 2 "$LIVE_PID" 2>&1)
+check "000 self-check with registered tunnel accepted" "0" "$?"
+case "$VERIFY_LOG" in *"Tunnel URL: https://brave-otter-1234.trycloudflare.com"*"Could not resolve host"*) check "verify prints URL and curl error" "yes" "yes" ;;
+    *) check "verify prints URL and curl error" "yes" "no: $VERIFY_LOG" ;; esac
+_kill_tunnel_pid "$LIVE_PID"
 grep -q 'TUNNEL_VERIFY_ATTEMPTS:-45' scripts/tunnel_start.sh
 check "tunnel start verifies patiently, not 15 tries" "0" "$?"
 
