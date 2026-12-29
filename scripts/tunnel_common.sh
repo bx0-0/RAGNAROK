@@ -210,7 +210,7 @@ _verify_tunnel_endpoint() {
 
     for _ in $(seq 1 "$max_attempts"); do
         local http_code
-        http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 \
+        http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 \
                      "${url}/v1/models" 2>/dev/null || true)
         if [ "$http_code" = "200" ] || [ "$http_code" = "429" ]; then
             return 0
@@ -233,5 +233,5 @@ try:
     print(status)
 except Exception:
     print('')
-" < <(curl -s "http://localhost:${port}/health" 2>/dev/null || true)
+" < <(curl -s --connect-timeout 3 --max-time 5 "http://localhost:${port}/health" 2>/dev/null || true)
 }
