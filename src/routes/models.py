@@ -6,7 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from src.config import _MODEL_LIST, MODEL_NUM_CTX, MODEL_NAME
+from src.config import ENGINE, _MODEL_LIST, MODEL_NUM_CTX, MODEL_NAME
 from src.state import _get_state, ask_ollama_unload
 from src.models.repair import RepairRequest
 from src.repair_manager import RepairError
@@ -53,6 +53,10 @@ async def unload_model_endpoint(request: Request):
 
     Body: {"model": "qwen3.5:9b"}  (optional; defaults to first configured model)
     """
+    if ENGINE == "strata":
+        from src.strata import unsupported_response
+        return JSONResponse(status_code=501,
+                            content=unsupported_response("Model unload"))
     state = _get_state(request)
 
     # Parse model from JSON body
@@ -110,6 +114,10 @@ async def repair_model_endpoint(request: Request, req: RepairRequest):
     Body: {"model": "...", "renderer": "...", "parser": "..."}
     (renderer / parser optional; at least one required)
     """
+    if ENGINE == "strata":
+        from src.strata import unsupported_response
+        return JSONResponse(status_code=501,
+                            content=unsupported_response("Model repair"))
     state = _get_state(request)
     if state.repairs is None:
         return JSONResponse(status_code=503, content={"error": {"message": "repair subsystem unavailable", "type": "server_error"}})

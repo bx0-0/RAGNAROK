@@ -8,6 +8,23 @@ _SHORT_ALIASES = {name: name.split("/", 3)[-1] for name in _RAW_MODEL_LIST if na
 _MODEL_LIST = [_SHORT_ALIASES.get(m, m) for m in _RAW_MODEL_LIST]
 MODEL_NAME = _MODEL_LIST[0]  # Default = first model
 
+# ─── Engine config ───
+# ollama (default, unchanged behaviour) | strata (Qwen4-35B-A3B packs
+# served by Strata's OpenAI-compatible API; see src/strata.py).
+ENGINE = (os.environ.get("ENGINE") or "ollama").strip().lower()
+if ENGINE not in ("ollama", "strata"):
+    raise ValueError(f"ENGINE must be 'ollama' or 'strata', got {ENGINE!r}")
+STRATA_BASE_URL = os.environ.get(
+    "STRATA_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+if ENGINE == "strata":
+    from src.strata import STRATA_MODELS
+    if len(_MODEL_LIST) != 1 or _MODEL_LIST[0] not in STRATA_MODELS:
+        raise ValueError(
+            "ENGINE=strata serves exactly one fixed model, one of "
+            f"{list(STRATA_MODELS)}; got {_MODEL_LIST}. "
+            "Example: bash start.sh --engine strata "
+            "--model qwen4-35b-a3b-compact")
+
 # ─── Server config ───
 MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "2"))
 _NUM_CTX_RAW = os.environ.get("NUM_CTX", "16384").split()

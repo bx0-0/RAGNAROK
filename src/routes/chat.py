@@ -8,9 +8,12 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response, JSONResponse
 
 from src.config import (
+    ENGINE,
     MODEL_NAME,
     KEEP_ALIVE,
     MAX_STREAM_SECONDS,
+    NUM_CTX,
+    NUM_PREDICT,
     model_opts,
     _MODEL_LIST,
 )
@@ -66,6 +69,57 @@ async def openai_completions(request: Request):
         state.semaphore.release()
         await log_request(request_id, "POST", "/v1/chat/completions", 400, 0, 0, 0, "BAD_JSON")
         return _BAD_JSON_RESPONSE
+
+    # ── Strata engine: proxy to Strata's OpenAI API ──
+    # Unsupported params never reject the request: they are dropped,
+    # named in the X-RAGNAROK-Ignored-Params header / `warnings`
+    # field / server log, and generation continues (src/strata.py).
+    if ENGINE == "strata":
+        from src.strata import build_strata_payload, proxy_chat
+        if not isinstance(raw, dict) or not raw.get("messages"):
+            state.semaphore.release()
+            return _BAD_JSON_RESPONSE
+        payload, warnings = build_strata_payload(
+            raw, model=MODEL_NAME, configured_ctx=NUM_CTX,
+            default_max_tokens=NUM_PREDICT)
+        await log_request_start(request_id, "POST",
+                                "/v1/chat/completions",
+                                extra="Engine=strata")
+        try:
+            resp = await proxy_chat(state.http_client, payload,
+                                    warnings, request_id)
+        except Exception as e:
+            state.semaphore.release()
+            logger.error(f"[{request_id}] Strata proxy crashed: {e}")
+            return Response(
+                status_code=502,
+                content=orjson.dumps({"error": {
+                    "message": f"Strata upstream error: {e}",
+                    "type": "upstream_error"}}),
+                media_type="application/json")
+        if not payload.get("stream"):
+            state.semaphore.release()
+            await log_request(request_id, "POST",
+                              "/v1/chat/completions",
+                              resp.status_code, 0, 0, 0, "STRATA")
+            return resp
+        # Streaming: hold the semaphore until the stream ends.
+        inner = resp.body_iterator
+
+        async def _gen():
+            state.register_stream(request_id, MODEL_NAME,
+                                  asyncio.current_task())
+            try:
+                async for chunk in inner:
+                    yield chunk
+            finally:
+                state.unregister_stream(request_id)
+                state.semaphore.release()
+                await log_request(request_id, "POST",
+                                  "/v1/chat/completions", 200, 0, 0, 0,
+                                  "STRATA-STREAM")
+        resp.body_iterator = _gen()
+        return resp
 
     # ── Resolve model: use client's model param if valid, else default ──
     if chat_req.model and chat_req.model in _MODEL_LIST:

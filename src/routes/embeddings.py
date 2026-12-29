@@ -6,7 +6,7 @@ import orjson
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from src.config import MODEL_NAME
+from src.config import ENGINE, MODEL_NAME
 from src.state import _get_state
 from src.logging import log_request_start, log_request
 from src.utils.helpers import read_body, fast_id
@@ -16,6 +16,12 @@ router = APIRouter()
 
 @router.post("/v1/embeddings")
 async def openai_embeddings(request: Request):
+    if ENGINE == "strata":
+        from src.strata import unsupported_response
+        return Response(status_code=501,
+                        content=orjson.dumps(
+                            unsupported_response("Embeddings")),
+                        media_type="application/json")
     state = _get_state(request)
     request_id = fast_id()
     start_time = time.monotonic()
