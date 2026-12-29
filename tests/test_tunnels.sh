@@ -56,6 +56,8 @@ _exec_tunnel_type() {
 _verify_tunnel_endpoint() {
     case "$1" in *pinggy*) return 1 ;; *) return 0 ;; esac
 }
+_wait_for_tunnel_registration() { return 0; }
+_tunnel_local_diagnostics() { return 0; }
 
 TUNNEL="pinggy,bore" ALL_TUNNELS=true start_tunnels 2>/dev/null
 check "all_tunnels falls through to bore" "bore" "$ACTIVE_TUNNEL"
@@ -132,6 +134,22 @@ VERIFY_LOG=$(_verify_tunnel_endpoint "https://brave-otter-1234.trycloudflare.com
 check "000 self-check with registered tunnel accepted" "0" "$?"
 case "$VERIFY_LOG" in *"Tunnel URL: https://brave-otter-1234.trycloudflare.com"*"Could not resolve host"*) check "verify prints URL and curl error" "yes" "yes" ;;
     *) check "verify prints URL and curl error" "yes" "no: $VERIFY_LOG" ;; esac
+_kill_tunnel_pid "$LIVE_PID"
+# cloudflared must use http2 + IPv4 origin, and registration is required
+grep -q 'CLOUDFLARED_PROTOCOL:-http2' scripts/tunnel_common.sh
+check "cloudflared forced to http2 by default" "0" "$?"
+grep -q 'http://127.0.0.1:${port}' scripts/tunnel_common.sh
+check "cloudflared origin is 127.0.0.1 not localhost" "0" "$?"
+echo "Your quick Tunnel has been created! https://x.trycloudflare.com" > "$TUNNEL_LOG_FILE"
+_tunnel_registered; check "created-only log is NOT registered" "1" "$?"
+echo "INF Registered tunnel connection connIndex=0 protocol=http2" >> "$TUNNEL_LOG_FILE"
+_tunnel_registered; check "registered log detected" "0" "$?"
+sleep 30 > /dev/null 2>&1 & LIVE_PID=$!
+_wait_for_tunnel_registration "$LIVE_PID" 4 >/dev/null 2>&1
+check "registration wait passes when registered" "0" "$?"
+echo "Your quick Tunnel has been created!" > "$TUNNEL_LOG_FILE"
+_wait_for_tunnel_registration "$LIVE_PID" 2 >/dev/null 2>&1
+check "registration wait fails when never registered" "1" "$?"
 _kill_tunnel_pid "$LIVE_PID"
 grep -q 'TUNNEL_VERIFY_ATTEMPTS:-45' scripts/tunnel_start.sh
 check "tunnel start verifies patiently, not 15 tries" "0" "$?"
