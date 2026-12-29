@@ -56,41 +56,29 @@ print_ragnarok_banner() {
     echo ""
 }
 
+# Alive = process exists. NEVER probe the public URL from inside the
+# notebook: on Kaggle the trycloudflare hostname does not resolve
+# internally (curl 000 / exit 6) even while the tunnel serves fine
+# externally, so a self-check declares a working tunnel dead and
+# restart-loops it (new URL every ~45s, external clients get empty
+# replies). Registration was already proven at startup verification.
+_tunnel_alive() { kill -0 "$1" 2>/dev/null; }
+
 run_tunnel_watchdog() {
     local tunnel_pid="$1"
     local active_type="${2:-${ACTIVE_TUNNEL:-trycloudflare}}"
     local port="${PORT:-8000}"
     local restart_count=0
-    local public_fails=0
     local names
     names=$(_parse_tunnel_list "${TUNNEL:-trycloudflare}") || names="trycloudflare"
 
     while true; do
         sleep 15
-        # Dead process (e.g. Pinggy free 60-min expiry closes the ssh),
-        # or public URL stops answering while the process lingers.
-        local dead=0
-        if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-            dead=1
-        else
-            local cur_url http_code
-            cur_url=$(cat "${URL_FILE}" 2>/dev/null || true)
-            if [ -n "$cur_url" ]; then
-                http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-                    --connect-timeout 5 --max-time 10 \
-                    "${cur_url}/v1/models" 2>/dev/null || true)
-                if [ "$http_code" = "200" ] || [ "$http_code" = "429" ]; then
-                    public_fails=0
-                else
-                    public_fails=$((public_fails + 1))
-                    [ "$public_fails" -ge 3 ] && dead=1
-                fi
-            fi
-        fi
-        [ "$dead" -eq 0 ] && continue
+        # Restart only when the tunnel process itself died (e.g.
+        # Pinggy free 60-min expiry closes the ssh).
+        _tunnel_alive "$tunnel_pid" && continue
 
         restart_count=$((restart_count + 1))
-        public_fails=0
         echo "⚠️  Tunnel (${active_type}) died/expired (restart #${restart_count}), checking backend..."
 
         local backend_up=0

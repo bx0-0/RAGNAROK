@@ -136,5 +136,22 @@ _kill_tunnel_pid "$LIVE_PID"
 grep -q 'TUNNEL_VERIFY_ATTEMPTS:-45' scripts/tunnel_start.sh
 check "tunnel start verifies patiently, not 15 tries" "0" "$?"
 
+# ── Watchdog must not restart on internal DNS failure ──
+# Kaggle cannot resolve its own trycloudflare hostname (curl 000),
+# so the old watchdog killed a working tunnel after 3 public-URL
+# probes. Alive check is process-only; watchdog source must contain
+# no public-URL curl.
+source scripts/tunnel_watchdog.sh
+sleep 30 > /dev/null 2>&1 & LIVE_PID=$!
+_tunnel_alive "$LIVE_PID"; check "watchdog sees live tunnel process" "0" "$?"
+_kill_tunnel_pid "$LIVE_PID"; sleep 0.2
+_tunnel_alive "$LIVE_PID" 2>/dev/null; check "watchdog sees dead tunnel process" "1" "$?"
+if grep -A3 'run_tunnel_watchdog()' scripts/tunnel_watchdog.sh >/dev/null && \
+   sed -n '/^run_tunnel_watchdog/,$p' scripts/tunnel_watchdog.sh | grep -q 'cur_url\|public_fails'; then
+    check "watchdog never probes public URL" "yes" "no"
+else
+    check "watchdog never probes public URL" "yes" "yes"
+fi
+
 [ "$FAIL" -eq 0 ] && echo "ALL TUNNEL TESTS PASSED" || echo "SOME TESTS FAILED"
 exit "$FAIL"
