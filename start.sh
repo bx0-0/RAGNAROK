@@ -19,6 +19,8 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$SCRIPT_DIR/config/settings.env"
 
+ENGINE=ollama
+STRATA_BASE_URL="http://127.0.0.1:8080"
 MODEL_NAME="qwen3.5:9b"
 MAX_CONCURRENT=1
 NUM_CTX=16384
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
                 shift
             done
             ;;
+        --engine)         ENGINE="$2"; shift 2 ;;
         --max-concurrent) MAX_CONCURRENT="$2"; shift 2 ;;
         --num-ctx)        NUM_CTX=""; shift; while [[ $# -gt 0 && ! "$1" =~ ^-- ]]; do NUM_CTX="${NUM_CTX}${NUM_CTX:+ }$1"; shift; done ;;
         --num-predict)    NUM_PREDICT="$2"; shift 2 ;;
@@ -82,6 +85,9 @@ while [[ $# -gt 0 ]]; do
         --verbose-log)    VERBOSE_LOG="$2"; shift 2 ;;
         --help)
             echo "Usage: bash start.sh [OPTIONS]"
+            echo "  --engine <ollama|strata>        Inference engine (default: ollama)"
+            echo "                                  strata: one fixed model only:"
+            echo "                                  qwen4-35b-a3b-compact|balanced|ultra"
             echo "  --model <model1> [model2] ...   Model(s) to load"
             echo "                                  Regular: qwen3.5:9b, llama3.1:8b"
             echo "                                  HuggingFace GGUF: hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF"
@@ -115,6 +121,19 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# ── Engine validation ──
+ENGINE=$(echo "$ENGINE" | tr '[:upper:]' '[:lower:]')
+if [ "$ENGINE" != "ollama" ] && [ "$ENGINE" != "strata" ]; then
+    echo -e "${RED}--engine must be ollama or strata (got: $ENGINE)${NC}"; exit 1
+fi
+if [ "$ENGINE" = "strata" ]; then
+    case "$MODEL_NAME" in
+        qwen4-35b-a3b-compact|qwen4-35b-a3b-balanced|qwen4-35b-a3b-ultra) ;;
+        *) echo -e "${RED}Strata mode serves one fixed model only: qwen4-35b-a3b-compact, qwen4-35b-a3b-balanced or qwen4-35b-a3b-ultra (got: $MODEL_NAME)${NC}"
+           echo -e "${YELLOW}Example: bash start.sh --engine strata --model qwen4-35b-a3b-compact${NC}"; exit 1 ;;
+    esac
+fi
+
 # Extract the first model as default
 FIRST_MODEL=$(echo "$MODEL_NAME" | awk '{print $1}')
 
@@ -131,7 +150,7 @@ for M in $MODEL_NAME; do
     DISPLAY_MODELS="$DISPLAY_MODELS "
 done
 
-export MODEL_NAME FIRST_MODEL MAX_CONCURRENT NUM_CTX NUM_PREDICT NUM_BATCH DRAFT_NUM_PREDICT
+export ENGINE STRATA_BASE_URL MODEL_NAME FIRST_MODEL MAX_CONCURRENT NUM_CTX NUM_PREDICT NUM_BATCH DRAFT_NUM_PREDICT
 export FLASH_ATTN NUM_GPU KEEP_ALIVE PORT DEBUG_MODE VERBOSE_LOG
 export TTS_ENABLED TTS_DEFAULT_ENGINE TTS_OMNIVOICE_DEVICE TTS_INFLECT_VARIANT TTS_MAX_CHARS
 export GC_IDLE_TIMEOUT GC_SWEEP_INTERVAL
@@ -153,7 +172,7 @@ echo -e "${BLUE}  |  |\  \   |  | |  | |  '--'  | |  | \   |    |  | |  | |  |\ 
 echo -e "${MAGENTA}  \`--' '--'  \`--' \`--'  \`------'  \`--'  \`--'    \`--' \`--' \`--' '--'     \`-----' \`--' '--' ${NC}"
 echo ""
 echo -e "  ${CYAN}${BOLD}GPU Model Gateway${NC}"
-echo -e "  ${DIM}Run Ollama on Kaggle & Colab GPUs with a public OpenAI-compatible API${NC}"
+echo -e "  ${DIM}Engine: ${GREEN}${ENGINE}${DIM} — public OpenAI-compatible API on Kaggle & Colab GPUs${NC}"
 echo ""
 echo -e "  ${DIM}Models: ${GREEN}${DISPLAY_MODELS}${DIM}    |    Port: ${YELLOW}${PORT}${NC}"
 echo -e "  ${DIM}Context: ${GREEN}${NUM_CTX}${DIM}    |    GPU: ${YELLOW}${NUM_GPU}${DIM}    |    Flash: ${YELLOW}${FLASH_ATTN}${NC}"
@@ -164,8 +183,13 @@ echo -e "${BOLD}${WHITE}[1/4]${NC} ${DIM}Installing dependencies...${NC}"
 bash "$SCRIPT_DIR/scripts/setup.sh"
 
 # ─── Step 2 ───
-echo -e "${BOLD}${WHITE}[2/4]${NC} ${DIM}Preparing Ollama & model(s)...${NC}"
-bash "$SCRIPT_DIR/scripts/install_model.sh"
+if [ "$ENGINE" = "strata" ]; then
+    echo -e "${BOLD}${WHITE}[2/4]${NC} ${DIM}Preparing Strata & model (GC off, embeddings/repair/unload return 501)...${NC}"
+    bash "$SCRIPT_DIR/scripts/install_strata.sh"
+else
+    echo -e "${BOLD}${WHITE}[2/4]${NC} ${DIM}Preparing Ollama & model(s)...${NC}"
+    bash "$SCRIPT_DIR/scripts/install_model.sh"
+fi
 
 # ─── Step 2.5 — TTS models (non-fatal) ───
 if [ "$TTS_ENABLED" = "true" ] || [ "$TTS_ENABLED" = "True" ]; then
@@ -184,7 +208,9 @@ pkill -f "src.server" 2>/dev/null || true
 fuser -k "${PORT}/tcp" 2>/dev/null || true
 sleep 1
 
-python3 -m src > "${SERVER_LOG_FILE}" 2>&1 &
+# Detached (own session, no stdin) so interrupting/ending the
+# notebook cell does not kill the gateway with its process group.
+setsid nohup python3 -m src > "${SERVER_LOG_FILE}" 2>&1 < /dev/null &
 SERVER_PID=$!
 echo -e "  ${DIM}PID: ${YELLOW}${SERVER_PID}${NC}"
 

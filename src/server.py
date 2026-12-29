@@ -12,6 +12,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.config import (
+    ENGINE,
+    STRATA_BASE_URL,
     MODEL_NAME,
     MAX_CONCURRENT,
     MODEL_NUM_CTX,
@@ -41,6 +43,37 @@ from src.logging import logger, _open_log_fh, _log_fh as _gw_log_fh
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     state = GatewayState()
+    _timeout = httpx.Timeout(connect=HTTP_CONNECT_TIMEOUT, read=HTTP_READ_TIMEOUT, write=HTTP_WRITE_TIMEOUT, pool=HTTP_POOL_TIMEOUT)
+    _limits = httpx.Limits(
+        max_connections=MAX_CONNECTIONS,
+        max_keepalive_connections=MAX_KEEPALIVE_CONNECTIONS,
+        keepalive_expiry=KEEPALIVE_EXPIRY,
+    )
+    if ENGINE == "strata":
+        # Plain HTTP client to Strata's OpenAI API; no Ollama client,
+        # no model manager / repair, and GC never runs (Strata owns
+        # the single loaded model; unload/repair/embeddings -> 501).
+        state.http_client = httpx.AsyncClient(
+            base_url=STRATA_BASE_URL, timeout=_timeout, limits=_limits)
+        state.models = None
+        state.repairs = None
+        state.warmup_task = asyncio.create_task(_warmup(state))
+        app.state.gw = state
+        _open_log_fh()
+        app.state.gc = None
+        print(f"\n{'='*60}\n  RAGNAROK (engine=strata)\n"
+              f"  Model: {MODEL_NAME}\n  Strata: {STRATA_BASE_URL}\n"
+              f"  Port: {PORT}\n  Context: {MODEL_NUM_CTX}\n"
+              f"  GC: off (Strata mode)\n{'='*60}\n", flush=True)
+        yield
+        state.warmup_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await state.warmup_task
+        await state.http_client.aclose()
+        if _gw_log_fh is not None:
+            _gw_log_fh.flush()
+            _gw_log_fh.close()
+        return
     state.http_client = ollama.AsyncClient(
         host=OLLAMA_BASE_URL,
         timeout=httpx.Timeout(connect=HTTP_CONNECT_TIMEOUT, read=HTTP_READ_TIMEOUT, write=HTTP_WRITE_TIMEOUT, pool=HTTP_POOL_TIMEOUT),

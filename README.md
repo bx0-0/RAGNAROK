@@ -51,6 +51,21 @@ Run these commands directly in a notebook cell:
 !bash start.sh --model qwen3.6:35b --verbose-log True --num-ctx 100000
 ```
 
+### Strata engine (Qwen4-35B-A3B)
+
+```bash
+!bash start.sh --engine strata --model qwen4-35b-a3b-compact
+# fixed models only: qwen4-35b-a3b-compact | -balanced | -ultra
+```
+
+Same tunnel URL, `/v1/models` and `/v1/chat/completions` (streaming
+included); Strata runs locally on `127.0.0.1:8080` behind the
+gateway. Embeddings / repair / unload return 501 and GC is off in
+this mode. Per-request parameters (`temperature`, `max_tokens`,
+`options.num_ctx`, ...) are mapped where Strata supports them;
+unsupported ones are ignored with a warning header/field, never a
+rejected request — full list in [docs/cli-flags.md](docs/cli-flags.md#strata-engine---engine-strata).
+
 You'll receive a public URL like:
 
 ```

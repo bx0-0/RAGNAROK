@@ -31,8 +31,8 @@ rm -f "$URL_FILE"
 
 # ── Phase 1: Health checks ──
 check_server_ready
-wait_model_warmup
-show_model_status
+wait_model_warmup || true
+show_model_status || true
 
 # ── Phase 2: Kill any remaining cloudflared instances ──
 pkill -9 -f cloudflared 2>/dev/null || true
@@ -49,7 +49,11 @@ if ! start_tunnels; then
 fi
 
 # ── Phase 5: Launch watchdog in background ──
-run_tunnel_watchdog "$TUNNEL_PID" "$ACTIVE_TUNNEL" &
+# Detached watchdog: survives the cell ending/interruption, like
+# the tunnel and server themselves.
+setsid nohup bash -c 'source "$1"; run_tunnel_watchdog "$2" "$3"' _ \
+    "$SCRIPT_DIR/tunnel_watchdog.sh" "$TUNNEL_PID" "$ACTIVE_TUNNEL" \
+    >> "${TUNNEL_LOG_FILE}.watchdog" 2>&1 < /dev/null &
 
 # ── Phase 6: Banner ──
 SEP=$(printf '=%.0s' $(seq 1 56))
@@ -103,7 +107,11 @@ if [ "${VERBOSE_LOG}" = "True" ] || [ "${VERBOSE_LOG}" = "true" ]; then
         if [ -f "$REQUEST_LOG_FILE" ]; then break; fi
         sleep 1
     done
-    tail -f "$REQUEST_LOG_FILE"
+    tail -f "$REQUEST_LOG_FILE" "${TUNNEL_LOG_FILE}.watchdog" 2>/dev/null
 else
-    while true; do sleep 60; done
+    # Keep the cell occupied while showing detached-watchdog output
+    # (restarts / new URLs). Interrupting the cell no longer kills
+    # server, tunnel or watchdog: all run in their own sessions.
+    touch "${TUNNEL_LOG_FILE}.watchdog"
+    tail -f "${TUNNEL_LOG_FILE}.watchdog"
 fi

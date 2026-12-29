@@ -10,6 +10,7 @@ import ollama
 from fastapi import Request
 
 from src.config import (
+    ENGINE,
     MODEL_NAME,
     MAX_CONCURRENT,
     KEEP_ALIVE,
@@ -179,6 +180,25 @@ def _get_state(request: Request) -> GatewayState:
 
 
 async def _warmup(state: GatewayState):
+    if ENGINE == "strata":
+        # Strata loads its model at launch; warm = its /v1/models
+        # answers and lists the configured model.
+        for _ in range(180):
+            try:
+                resp = await state.http_client.get("/v1/models")
+                if resp.status_code == 200:
+                    state.warmup_ok = True
+                    state.is_warm = True
+                    logger.info(f"Strata model '{MODEL_NAME}' is ready!")
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(10)
+        state.warmup_ok = False
+        state.is_warm = False
+        logger.warning("Strata did not become ready; "
+                       "server will return 503.")
+        return
     try:
         await state.http_client.chat(
             model=MODEL_NAME,

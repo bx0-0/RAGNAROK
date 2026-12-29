@@ -6,6 +6,7 @@ All flags override `config/settings.env` values. Repeat `--model` to load multip
 
 | Flag | Description | Default |
 |---|---|---|
+| `--engine <ollama\|strata>` | Inference engine (see Strata section below) | `ollama` |
 | `--model <name>` | Ollama model or `hf.co/...` (repeatable for multi-model) | `qwen3.5:9b` |
 | `--max-concurrent <n>` | Max simultaneous requests before 429 rejection | `2` |
 | `--num-ctx <n>` | Context window in tokens | `16384` |
@@ -126,3 +127,63 @@ The `ragnrok` command (repo root) is a lightweight Bash CLI. No Python CLI frame
 > **`create` housekeeping:** the CLI auto-installs the Python `ollama` dependency and auto-starts `ollama serve` when missing (reusing `scripts/setup.sh`). On a successful create, the source `.gguf` file(s) are removed from storage (weights now live in Ollama's model store); set `RAGNROK_KEEP_GGUF=1` to keep them.
 >
 > **Storage location:** Kaggle → `/kaggle/working/.ragnrok`, Colab → `/tmp/.ragnrok`, local → `~/.ragnrok`. Override with `RAGNROK_STORAGE_DIR`.
+
+## Strata engine (`--engine strata`)
+
+```bash
+bash start.sh --engine strata --model qwen4-35b-a3b-compact
+# fixed models only: qwen4-35b-a3b-compact | qwen4-35b-a3b-balanced | qwen4-35b-a3b-ultra
+```
+
+`ENGINE=ollama|strata` in `config/settings.env` (default `ollama`,
+unchanged behaviour); `--engine` overrides it. Strata (pinned
+v0.2.44, `scripts/install_strata.sh`) serves one model over its local
+OpenAI API at `127.0.0.1:8080` (`STRATA_BASE_URL`); RAGNAROK proxies
+chat (streaming included) to it, so the tunnel URL, `/v1/models` and
+`/v1/chat/completions` are exactly the same as in Ollama mode.
+Embeddings, model repair and model unload return **501** in Strata
+mode, and GC does not run. `--num-ctx`/`NUM_CTX` maps to Strata's
+launch context bucket (`32k`/`64k`/`128k`, smallest covering bucket,
+capped at 128k with a warning).
+
+### Per-request parameters in Strata mode
+
+Users may edit generation parameters per request (OpenAI-style
+top-level fields and/or Ollama-style `options{}`; top-level wins).
+**An unsupported parameter never rejects the request** — it is
+dropped, named in the `X-RAGNAROK-Ignored-Params` response header,
+the `warnings` field (non-streaming JSON) and the server log, and
+generation continues normally.
+
+Accepted / mapped:
+
+| Parameter | Mapped to |
+|---|---|
+| `model` (the loaded fixed model) | Strata `model` |
+| `messages`, `stream`, `tools`, `tool_choice`, `stream_options`, `response_format` | passed through |
+| `temperature`, `top_p`, `top_k`, `min_p` | passed through (range-checked) |
+| `presence_penalty`, `frequency_penalty`, `repetition_penalty` | passed through |
+| `seed`, `stop` | passed through |
+| `max_tokens`, `max_completion_tokens`, `options.num_predict` | `max_tokens` (`num_predict: -1` = no cap) |
+| `options.repeat_penalty` | `repetition_penalty` |
+| `reasoning_effort` | passed through |
+| `thinking` (bool) | `chat_template_kwargs.enable_thinking` |
+| `chat_template_kwargs` | passed through |
+| `num_ctx` / `ctx` / `context` / `context_length` / `max_context` / `max_context_length` / `n_ctx` (top-level or in `options{}`), at or below the launch context | accepted — covered by the launch context chosen from `--num-ctx` |
+
+Ignored with notice (request still succeeds): a ctx larger than the
+launch context (restart with a bigger `--num-ctx`, max 131072, to
+raise it), a `model` other than the loaded one, `keep_alive`,
+`num_batch`, `num_gpu`, `num_thread`, `flash_attn`,
+`draft_num_predict`, `mirostat`, `mirostat_eta`, `mirostat_tau`,
+`tfs_z`, `typical_p`, `repeat_last_n`, `penalize_newline`,
+`logit_bias`, `logprobs`, `top_logprobs`, `n` (values other than 1),
+`modalities`, `audio`, `parallel_tool_calls`, `user`, `metadata`,
+`store`, `service_tier`, `prediction`, `web_search_options`, any
+other unknown parameter, and any supported parameter sent with a
+malformed/out-of-range value.
+
+In Ollama mode the same per-request fields override the server
+defaults: `options{}` is merged over `model_opts`, `max_tokens` →
+`options.num_predict`, the ctx spellings above → `options.num_ctx`,
+and `repetition_penalty` → `options.repeat_penalty`.

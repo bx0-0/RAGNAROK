@@ -12,7 +12,7 @@ check_server_ready() {
     for i in $(seq 1 30); do
         sleep 2
         printf "\033[0;36m.\033[0m"
-        if curl -s -o /dev/null -w "%{http_code}" \
+        if curl -s --connect-timeout 3 --max-time 5 -o /dev/null -w "%{http_code}" \
                "http://localhost:$port/v1/models" 2>/dev/null | grep -qE "200|429"; then
             echo " ✅"
             return 0
@@ -38,12 +38,32 @@ wait_model_warmup() {
     done
     echo ""
     echo "  ⚠️  Model warmup didn't finish in time — proceeding anyway"
-    return 1
+    return 0
 }
 
 show_model_status() {
+    # Never fatal: this is only a status display. It must not exit the
+    # launcher (tunnel_orchestrate.sh runs under `set -e`, and a failing
+    # command substitution here used to kill the whole cell in strata
+    # mode, where no Ollama server is running and `ollama ps` fails).
     echo -ne "  ├─ Checking model status"
-    OLLAMA_PS=$(ollama ps 2>/dev/null)
+    if [ "${ENGINE:-ollama}" = "strata" ]; then
+        local base="${STRATA_BASE_URL:-http://127.0.0.1:8080}" code="" attempt
+        for attempt in 1 2 3; do
+            code=$(curl -s --connect-timeout 3 --max-time 5 -o /dev/null \
+                -w "%{http_code}" "${base}/v1/models" 2>/dev/null || true)
+            [ "$code" = "200" ] && break
+            sleep 2
+        done
+        if [ "$code" = "200" ]; then
+            echo " ✅"
+            echo -e "  \033[0;36m\033[1m│\033[0m \033[0;32mStrata: ${MODEL_NAME:-model} at ${base}/v1\033[0m"
+        else
+            echo " ⚠️  (Strata /v1/models answered '${code:-no response}' — continuing anyway)"
+        fi
+        return 0
+    fi
+    OLLAMA_PS=$(timeout 10 ollama ps 2>/dev/null || true)
     if [ -n "$OLLAMA_PS" ]; then
         echo " ✅"
         echo ""
@@ -57,4 +77,5 @@ show_model_status() {
     else
         echo " ⚠️"
     fi
+    return 0
 }
