@@ -53,7 +53,7 @@ _wait_for_tunnel_url() {
 
     while [ "$elapsed" -lt "$timeout" ]; do
         local found_url
-        found_url=_extract_url_from_logs
+        found_url=$(_extract_url_from_logs)
         if [ -n "$found_url" ]; then
             _write_url_file "$found_url"
             echo "$found_url"
@@ -218,24 +218,30 @@ _verify_tunnel_endpoint() {
     local pid="${3:-}"
     local interval="${TUNNEL_VERIFY_INTERVAL:-2}"
     local attempt path http_code body_file body_snippet last="no response yet"
+    local curl_err_file curl_rc curl_err saw_http=0
+    echo "" >&2
+    echo "  ├─ Tunnel URL: ${url}" >&2
     body_file=$(mktemp "${TMPDIR:-/tmp}/ragnarok-verify.XXXXXX" 2>/dev/null || echo /tmp/ragnarok-verify.$$)
+    curl_err_file=$(mktemp "${TMPDIR:-/tmp}/ragnarok-verify-err.XXXXXX" 2>/dev/null || echo /tmp/ragnarok-verify-err.$$)
 
     for attempt in $(seq 1 "$max_attempts"); do
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
             echo "" >&2
             echo "  ├─ Tunnel process exited during verification (last: ${last})" >&2
-            rm -f "$body_file"
+            rm -f "$body_file" "$curl_err_file"
             return 1
         fi
         if [ $((attempt % 2)) -eq 1 ]; then path="/health"; else path="/v1/models"; fi
-        http_code=$(curl -s -o "$body_file" -w "%{http_code}" \
+        http_code=$(curl -sS -o "$body_file" -w "%{http_code}" \
                      --connect-timeout 5 --max-time 10 \
-                     "${url}${path}" 2>/dev/null || true)
+                     "${url}${path}" 2>"$curl_err_file"); curl_rc=$?
+        curl_err=$(head -c 200 "$curl_err_file" 2>/dev/null | tr '\n\r' '  ' || true)
+        [ -n "$http_code" ] && [ "$http_code" != "000" ] && saw_http=1
         body_snippet=$(head -c 160 "$body_file" 2>/dev/null | tr '\n\r' '  ' || true)
-        last="GET ${path} -> ${http_code:-000}${body_snippet:+ body: ${body_snippet}}"
+        last="GET ${url}${path} -> ${http_code:-000} (curl exit ${curl_rc}${curl_err:+: ${curl_err}})${body_snippet:+ body: ${body_snippet}}"
         case "$http_code" in
             200|401|403|429)
-                rm -f "$body_file"
+                rm -f "$body_file" "$curl_err_file"
                 return 0
                 ;;
         esac
@@ -249,7 +255,21 @@ _verify_tunnel_endpoint() {
     done
     echo "" >&2
     echo "  ├─ Verification gave up after ${max_attempts} tries (last: ${last})" >&2
-    rm -f "$body_file"
+    # Kaggle often cannot resolve/reach its own trycloudflare hostname
+    # from inside the notebook (curl 000 / DNS) even though the tunnel
+    # is registered and reachable from outside. If we never got any
+    # HTTP answer, the process is alive and cloudflared logged a
+    # registered connection, accept with a loud warning instead of
+    # killing a probably-working tunnel.
+    if [ "$saw_http" -eq 0 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
+       && grep -qiE 'Registered tunnel connection|Connection .* registered|Your quick Tunnel has been created' "${TUNNEL_LOG_FILE}" 2>/dev/null; then
+        echo "  ├─ ⚠️  Self-check could not reach ${url} from inside this notebook," >&2
+        echo "  │   but the tunnel process is alive and registered with Cloudflare." >&2
+        echo "  │   Publishing the URL anyway; test it from outside Kaggle." >&2
+        rm -f "$body_file" "$curl_err_file"
+        return 0
+    fi
+    rm -f "$body_file" "$curl_err_file"
     return 1
 }
 
