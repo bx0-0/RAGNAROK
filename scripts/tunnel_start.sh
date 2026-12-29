@@ -32,6 +32,8 @@ try_one_tunnel() {
         _kill_tunnel_pid "$pid"
         return 1
     fi
+    echo "" >&2
+    echo "  ├─ ${type} URL: ${url}" >&2
     echo -ne "  ├─ Verifying ${type} endpoint" >&2
     sleep 2
     # Patient verify (~90s+): trycloudflare DNS/edge propagation can
@@ -56,12 +58,13 @@ start_tunnels() {
     local names
     names=$(_parse_tunnel_list "$list_raw") || return 1
 
-    local first=1 type
+    local first=1 type tried=" "
     for type in $names; do
         if [ "$first" -eq 0 ] && [ "$all" != "true" ] && [ "$all" != "True" ]; then
             break
         fi
         first=0
+        tried="${tried}${type} "
         if try_one_tunnel "$type"; then
             return 0
         fi
@@ -69,6 +72,17 @@ start_tunnels() {
             echo "  ├─ ${type} failed, trying next tunnel..." >&2
         fi
     done
+    # A dead primary tunnel helps nobody: even with all_tunnels=false,
+    # fall back to the other free tunnels unless explicitly disabled.
+    if [ "${TUNNEL_NO_FALLBACK:-false}" != "true" ]; then
+        for type in pinggy bore localhost trycloudflare; do
+            case "$tried" in *" ${type} "*) continue ;; esac
+            echo "  ├─ Primary tunnel failed; falling back to ${type}..." >&2
+            if try_one_tunnel "$type"; then
+                return 0
+            fi
+        done
+    fi
     echo "❌ No tunnel could be established (tried: ${list_raw}, all_tunnels=${all})" >&2
     return 1
 }
