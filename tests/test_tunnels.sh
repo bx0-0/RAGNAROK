@@ -171,5 +171,43 @@ else
     check "watchdog never probes public URL" "yes" "yes"
 fi
 
+
+# ── Quick-tunnel name never published in public DNS ──
+# Registered + local 200 but NXDOMAIN outside = dead URL. Verify must
+# FAIL so start_tunnels falls back to pinggy/bore, not publish it.
+cat > "$TUNNEL_LOG_FILE" <<'LOG'
+2026-12-29T14:26:27Z INF Registered tunnel connection connIndex=0 protocol=http2
+LOG
+curl() {
+    case "$*" in
+        *dns-query*|*dns.google*) printf '{"Status":3}' ;;
+        *) echo "curl: (6) Could not resolve host" >&2; printf '000'; return 6 ;;
+    esac
+}
+sleep 30 > /dev/null 2>&1 & LIVE_PID=$!
+VERIFY_LOG=$(_verify_tunnel_endpoint "https://ghost-name.trycloudflare.com" 6 "$LIVE_PID" 2>&1)
+check "NXDOMAIN quick-tunnel verify fails for fallback" "1" "$?"
+case "$VERIFY_LOG" in *"not in public DNS"*) check "NXDOMAIN reason printed" "yes" "yes" ;;
+    *) check "NXDOMAIN reason printed" "yes" "no: $VERIFY_LOG" ;; esac
+# Same, but public DNS has the record: accept despite internal DNS.
+curl() {
+    case "$*" in
+        *dns-query*|*dns.google*) printf '{"Status":0,"Answer":[{"type":1,"data":"203.0.113.7"}]}' ;;
+        *) echo "curl: (6) Could not resolve host" >&2; printf '000'; return 6 ;;
+    esac
+}
+_verify_tunnel_endpoint "https://real-name.trycloudflare.com" 6 "$LIVE_PID" >/dev/null 2>&1
+check "public-DNS record accepts despite internal DNS fail" "0" "$?"
+_kill_tunnel_pid "$LIVE_PID"
+# Detached lifecycle: server, tunnels, watchdog survive cell end.
+grep -q 'setsid nohup ./cloudflared' scripts/tunnel_common.sh
+check "cloudflared detached with setsid/nohup" "0" "$?"
+grep -q 'setsid nohup python3 -m src' start.sh
+check "gateway server detached with setsid/nohup" "0" "$?"
+grep -q 'setsid nohup bash -c' scripts/tunnel_orchestrate.sh
+check "watchdog detached with setsid/nohup" "0" "$?"
+grep -q -- '--http-host-header' scripts/tunnel_common.sh
+check "cloudflared pins origin Host header" "0" "$?"
+
 [ "$FAIL" -eq 0 ] && echo "ALL TUNNEL TESTS PASSED" || echo "SOME TESTS FAILED"
 exit "$FAIL"
