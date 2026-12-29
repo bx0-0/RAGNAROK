@@ -31,8 +31,8 @@ rm -f "$URL_FILE"
 
 # ── Phase 1: Health checks ──
 check_server_ready
-wait_model_warmup
-show_model_status
+wait_model_warmup || true
+show_model_status || true
 
 # ── Phase 2: Kill any remaining cloudflared instances ──
 pkill -9 -f cloudflared 2>/dev/null || true
