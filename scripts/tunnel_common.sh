@@ -38,11 +38,57 @@ _launch_cloudflared() {
 # ── Raw exec (no wait, no retry) — for watchdog inline restarts ──
 _exec_cloudflared() {
     local port="${1:-${PORT:-8000}}"
+    # Force HTTP/2 over TCP by default: QUIC (UDP 7844) is unreliable
+    # on Kaggle/Colab networks — precheck can pass yet the tunnel
+    # never registers, so the printed URL never opens from outside.
+    # 127.0.0.1 (not localhost) avoids an IPv6 ::1 origin miss when
+    # the gateway binds IPv4 0.0.0.0 only.
     ./cloudflared tunnel \
-        --url "http://localhost:${port}" \
-        --metrics 0.0.0.0:8282 \
+        --protocol "${CLOUDFLARED_PROTOCOL:-http2}" \
+        --url "http://127.0.0.1:${port}" \
+        --metrics 127.0.0.1:8282 \
         --no-autoupdate \
         > "${TUNNEL_LOG_FILE}" 2>&1 &
+}
+
+# ── Has cloudflared actually registered with the edge? ──
+# "Your quick Tunnel has been created" only means a hostname was
+# allocated; without a registered connection the URL is dead from
+# outside (error 1033 / NXDOMAIN), so never accept that alone.
+_tunnel_registered() {
+    grep -qiE 'Registered tunnel connection|Connection .* registered' \
+        "${TUNNEL_LOG_FILE}" 2>/dev/null
+}
+
+# ── Wait until cloudflared registers; print diagnostics ──
+_wait_for_tunnel_registration() {
+    local pid="${1:-}" timeout="${2:-${TUNNEL_REGISTER_TIMEOUT:-60}}"
+    local elapsed=0
+    while [ "$elapsed" -lt "$timeout" ]; do
+        if _tunnel_registered; then
+            echo "  ├─ cloudflared registered: $(grep -iE 'Registered tunnel connection' "${TUNNEL_LOG_FILE}" | tail -1)" >&2
+            return 0
+        fi
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            echo "  ├─ ❌ cloudflared died before registering" >&2
+            tail -10 "${TUNNEL_LOG_FILE}" 2>/dev/null >&2 || true
+            return 1
+        fi
+        sleep 2; elapsed=$((elapsed + 2))
+    done
+    echo "  ├─ ❌ cloudflared never registered within ${timeout}s (protocol=${CLOUDFLARED_PROTOCOL:-http2}); URL would not open from outside" >&2
+    grep -iE 'ERR|Failed|Retrying|Switching|Registered' "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -10 >&2 || true
+    return 1
+}
+
+# ── Local origin diagnostics (proves FastAPI side before blaming tunnel) ──
+_tunnel_local_diagnostics() {
+    local port="${PORT:-8000}" path code
+    for path in /health /v1/models; do
+        code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 3 --max-time 5 \
+               "http://127.0.0.1:${port}${path}" 2>/dev/null || echo 000)
+        echo "  ├─ local GET http://127.0.0.1:${port}${path} -> ${code}" >&2
+    done
 }
 
 # ── Wait for the tunnel URL to appear in logs ──
@@ -218,7 +264,7 @@ _verify_tunnel_endpoint() {
     local pid="${3:-}"
     local interval="${TUNNEL_VERIFY_INTERVAL:-2}"
     local attempt path http_code body_file body_snippet last="no response yet"
-    local curl_err_file curl_rc curl_err saw_http=0
+    local curl_err_file curl_rc curl_err saw_http=0 dns_fails=0
     echo "" >&2
     echo "  ├─ Tunnel URL: ${url}" >&2
     body_file=$(mktemp "${TMPDIR:-/tmp}/ragnarok-verify.XXXXXX" 2>/dev/null || echo /tmp/ragnarok-verify.$$)
@@ -237,6 +283,17 @@ _verify_tunnel_endpoint() {
                      "${url}${path}" 2>"$curl_err_file"); curl_rc=$?
         curl_err=$(head -c 200 "$curl_err_file" 2>/dev/null | tr '\n\r' '  ' || true)
         [ -n "$http_code" ] && [ "$http_code" != "000" ] && saw_http=1
+        [ "$curl_rc" -eq 6 ] && dns_fails=$((dns_fails + 1))
+        # Inside Kaggle the hostname may never resolve locally even
+        # though the tunnel is registered and fine from outside;
+        # do not burn 90s proving that five times is enough.
+        if [ "$dns_fails" -ge 5 ] && _tunnel_registered; then
+            echo "" >&2
+            echo "  ├─ ⚠️  Self-check cannot resolve ${url} inside this notebook," >&2
+            echo "  │   but cloudflared is registered; publishing for outside test." >&2
+            rm -f "$body_file" "$curl_err_file"
+            return 0
+        fi
         body_snippet=$(head -c 160 "$body_file" 2>/dev/null | tr '\n\r' '  ' || true)
         last="GET ${url}${path} -> ${http_code:-000} (curl exit ${curl_rc}${curl_err:+: ${curl_err}})${body_snippet:+ body: ${body_snippet}}"
         case "$http_code" in
@@ -262,7 +319,7 @@ _verify_tunnel_endpoint() {
     # registered connection, accept with a loud warning instead of
     # killing a probably-working tunnel.
     if [ "$saw_http" -eq 0 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
-       && grep -qiE 'Registered tunnel connection|Connection .* registered|Your quick Tunnel has been created' "${TUNNEL_LOG_FILE}" 2>/dev/null; then
+       && _tunnel_registered "${TUNNEL_LOG_FILE}" 2>/dev/null; then
         echo "  ├─ ⚠️  Self-check could not reach ${url} from inside this notebook," >&2
         echo "  │   but the tunnel process is alive and registered with Cloudflare." >&2
         echo "  │   Publishing the URL anyway; test it from outside Kaggle." >&2
