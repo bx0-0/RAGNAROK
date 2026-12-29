@@ -11,6 +11,9 @@ if pgrep -f "src.server" >/dev/null 2>&1; then pkill -f "src.server"; fi
 if fuser 8000/tcp >/dev/null 2>&1; then fuser -k 8000/tcp; fi
 # Do not force-re-download cloudflared; existence check handles it later
 
+if [ "${ENGINE:-ollama}" = "strata" ]; then
+echo "  ├─ Engine: strata — skipping zstd/Ollama install"
+else
 echo "  ├─ Installing zstd (required by Ollama)..."
 apt-get update -qq > /dev/null 2>&1 && apt-get install -y -qq zstd > /dev/null 2>&1 || true
 
@@ -33,6 +36,8 @@ if ! command -v ollama &> /dev/null; then
     done
 else
     echo "  │  ℹ️  Ollama already installed"
+fi
+
 fi
 
 echo "  ├─ Installing Python packages..."
