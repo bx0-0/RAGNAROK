@@ -60,6 +60,45 @@ try_one_tunnel() {
     return 0
 }
 
+# ── Try one tunnel type, retrying fresh quick tunnels ──
+# Cloudflare quick-tunnel DNS provisioning is asynchronous and can
+# lag or never land for a given hostname (registered + local 200,
+# yet NXDOMAIN for the whole internet; known delays since Dec 2026,
+# cloudflared issue 1835). One dead name must not lose Cloudflare
+# entirely: kill it and roll a NEW quick tunnel (new hostname) up
+# to CLOUDFLARE_TUNNEL_ATTEMPTS times (default 3) before the caller
+# falls back to pinggy/bore. Each attempt verifies for fewer tries
+# than a lone tunnel (CLOUDFLARE_VERIFY_ATTEMPTS, default 20) so
+# three attempts cost about what one patient 45-try verify did.
+# A named tunnel would avoid this but needs a Cloudflare account +
+# domain + token, so it stays opt-in future work, not the default.
+try_tunnel_type() {
+    local type="$1"
+    if [ "$type" != "trycloudflare" ]; then
+        try_one_tunnel "$type"
+        return $?
+    fi
+    local attempts="${CLOUDFLARE_TUNNEL_ATTEMPTS:-3}"
+    case "$attempts" in ''|*[!0-9]*) attempts=3 ;; esac
+    [ "$attempts" -lt 1 ] && attempts=1
+    [ "$attempts" -gt 5 ] && attempts=5
+    local verify="${TUNNEL_VERIFY_ATTEMPTS:-${CLOUDFLARE_VERIFY_ATTEMPTS:-20}}"
+    local attempt
+    for attempt in $(seq 1 "$attempts"); do
+        [ "$attempts" -gt 1 ] && \
+            echo "  ├─ Cloudflare quick tunnel attempt ${attempt}/${attempts} (fresh hostname each time)" >&2
+        if TUNNEL_VERIFY_ATTEMPTS="$verify" try_one_tunnel "$type"; then
+            return 0
+        fi
+        if [ "$attempt" -lt "$attempts" ]; then
+            echo "  ├─ Quick-tunnel name did not publish; rolling a new one..." >&2
+            sleep "${CLOUDFLARE_RETRY_DELAY:-5}"
+        fi
+    done
+    echo "  ├─ Cloudflare quick tunnel failed ${attempts} time(s); falling back" >&2
+    return 1
+}
+
 # ── Start tunnels honouring TUNNEL list + ALL_TUNNELS ──
 start_tunnels() {
     local list_raw="${TUNNEL:-trycloudflare}"
@@ -74,7 +113,7 @@ start_tunnels() {
         fi
         first=0
         tried="${tried}${type} "
-        if try_one_tunnel "$type"; then
+        if try_tunnel_type "$type"; then
             return 0
         fi
         if [ "$all" = "true" ] || [ "$all" = "True" ]; then
@@ -87,7 +126,7 @@ start_tunnels() {
         for type in pinggy bore localhost trycloudflare; do
             case "$tried" in *" ${type} "*) continue ;; esac
             echo "  ├─ Primary tunnel failed; falling back to ${type}..." >&2
-            if try_one_tunnel "$type"; then
+            if try_tunnel_type "$type"; then
                 return 0
             fi
         done
