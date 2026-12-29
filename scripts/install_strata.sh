@@ -43,7 +43,7 @@ echo "  ├─ Engine: strata $STRATA_VERSION, model: $MODEL_NAME"
 echo "  ├─ Context: NUM_CTX=$CTX_FIRST -> strata --context $CONTEXT"
 
 # ── Already serving the right model? Reuse it. ──
-if curl -s "http://127.0.0.1:${STRATA_PORT}/v1/models" 2>/dev/null \
+if curl -s --connect-timeout 3 --max-time 5 "http://127.0.0.1:${STRATA_PORT}/v1/models" 2>/dev/null \
         | grep -q "$MODEL_NAME"; then
     echo "  └─ Strata already serving $MODEL_NAME on :$STRATA_PORT"
     exit 0
@@ -78,7 +78,7 @@ strata launch --family qwen4-35b-a3b --model "$PACK" \
 echo -n "  ├─ Waiting for Strata API on 127.0.0.1:$STRATA_PORT "
 READY=0
 for i in $(seq 1 "${STRATA_READY_WAIT:-180}"); do
-    if curl -s -o /dev/null -w "%{http_code}" \
+    if curl -s --connect-timeout 3 --max-time 5 -o /dev/null -w "%{http_code}" \
             "http://127.0.0.1:${STRATA_PORT}/v1/models" 2>/dev/null \
             | grep -q "200"; then
         READY=1; break
