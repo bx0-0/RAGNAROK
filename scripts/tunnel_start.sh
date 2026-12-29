@@ -34,7 +34,9 @@ try_one_tunnel() {
     fi
     echo -ne "  ├─ Verifying ${type} endpoint" >&2
     sleep 2
-    if ! _verify_tunnel_endpoint "$url" 15; then
+    # Patient verify (~90s+): trycloudflare DNS/edge propagation can
+    # lag far behind the printed URL; do not kill a live tunnel early.
+    if ! _verify_tunnel_endpoint "$url" "${TUNNEL_VERIFY_ATTEMPTS:-45}" "$pid"; then
         echo " ❌ (health check failed)" >&2
         _kill_tunnel_pid "$pid"
         return 1

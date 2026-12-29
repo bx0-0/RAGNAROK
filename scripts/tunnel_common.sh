@@ -204,20 +204,52 @@ _write_url_file() {
 }
 
 # ── Verify the tunnel endpoint responds ──
+# trycloudflare hostnames often need well over 30s for DNS/edge
+# propagation after the URL is printed, even though the local server
+# is already healthy. Killing the tunnel after ~15 quick tries (the
+# old behaviour) threw away working tunnels, so verify patiently:
+# alternate /health and /v1/models, log the last status/body seen,
+# and only give up after TUNNEL_VERIFY_ATTEMPTS tries. 401/403/429
+# also prove the request reached an HTTP origin, so they count as
+# reachable. Optional $3 = tunnel PID; abort early only if it died.
 _verify_tunnel_endpoint() {
     local url="$1"
-    local max_attempts="${2:-30}"
+    local max_attempts="${2:-${TUNNEL_VERIFY_ATTEMPTS:-45}}"
+    local pid="${3:-}"
+    local interval="${TUNNEL_VERIFY_INTERVAL:-2}"
+    local attempt path http_code body_file body_snippet last="no response yet"
+    body_file=$(mktemp "${TMPDIR:-/tmp}/ragnarok-verify.XXXXXX" 2>/dev/null || echo /tmp/ragnarok-verify.$$)
 
-    for _ in $(seq 1 "$max_attempts"); do
-        local http_code
-        http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 \
-                     "${url}/v1/models" 2>/dev/null || true)
-        if [ "$http_code" = "200" ] || [ "$http_code" = "429" ]; then
-            return 0
+    for attempt in $(seq 1 "$max_attempts"); do
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            echo "" >&2
+            echo "  ├─ Tunnel process exited during verification (last: ${last})" >&2
+            rm -f "$body_file"
+            return 1
         fi
-        sleep 2
+        if [ $((attempt % 2)) -eq 1 ]; then path="/health"; else path="/v1/models"; fi
+        http_code=$(curl -s -o "$body_file" -w "%{http_code}" \
+                     --connect-timeout 5 --max-time 10 \
+                     "${url}${path}" 2>/dev/null || true)
+        body_snippet=$(head -c 160 "$body_file" 2>/dev/null | tr '\n\r' '  ' || true)
+        last="GET ${path} -> ${http_code:-000}${body_snippet:+ body: ${body_snippet}}"
+        case "$http_code" in
+            200|401|403|429)
+                rm -f "$body_file"
+                return 0
+                ;;
+        esac
+        if [ $((attempt % 10)) -eq 0 ]; then
+            echo "" >&2
+            echo "  ├─ Still verifying (${attempt}/${max_attempts}, last: ${last})" >&2
+            echo -ne "  ├─ Verifying endpoint" >&2
+        fi
+        sleep "$interval"
         printf "\033[0;36m.\033[0m" >&2
     done
+    echo "" >&2
+    echo "  ├─ Verification gave up after ${max_attempts} tries (last: ${last})" >&2
+    rm -f "$body_file"
     return 1
 }
 

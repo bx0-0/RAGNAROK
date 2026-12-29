@@ -74,5 +74,44 @@ check "ollama status check never exits launcher" "0" "$?"
 grep -q 'skipping zstd/Ollama' scripts/setup.sh
 check "setup skips Ollama install in strata mode" "0" "$?"
 
+# ── Patient tunnel verification (trycloudflare propagation) ──
+# Restore the real verifier (mocked above) and mock curl instead:
+# edge answers 530 for a while, then /health succeeds.
+source scripts/tunnel_common.sh
+export TUNNEL_VERIFY_INTERVAL=0
+CURL_COUNT_FILE=/tmp/ragnarok-test-curl-count
+echo 0 > "$CURL_COUNT_FILE"
+curl() {
+    local out="" url="" prev=""
+    for a in "$@"; do
+        [ "$prev" = "-o" ] && out="$a"
+        prev="$a"; url="$a"
+    done
+    local n=$(( $(cat "$CURL_COUNT_FILE") + 1 )); echo "$n" > "$CURL_COUNT_FILE"
+    if [ "${CURL_MODE:-ok}" = "dead" ]; then
+        echo 'error code: 1033' > "$out"; printf '530'
+    elif [ "$n" -le 4 ]; then
+        echo '{"error":"edge not ready"}' > "$out"; printf '530'
+    elif [ "${CURL_MODE:-ok}" = "forbidden" ]; then
+        echo 'forbidden' > "$out"; printf '403'
+    else
+        echo '{"status":"ready"}' > "$out"; printf '200'
+    fi
+}
+echo 0 > "$CURL_COUNT_FILE"; CURL_MODE=ok _verify_tunnel_endpoint "https://x.trycloudflare.com" 10 2>/dev/null
+check "verify retries past 530 until healthy" "0" "$?"
+echo 0 > "$CURL_COUNT_FILE"; CURL_MODE=forbidden _verify_tunnel_endpoint "https://x.trycloudflare.com" 10 2>/dev/null
+check "verify accepts 403 as reachable origin" "0" "$?"
+echo 0 > "$CURL_COUNT_FILE"
+VERIFY_LOG=$(CURL_MODE=dead _verify_tunnel_endpoint "https://x.trycloudflare.com" 3 2>&1)
+check "verify failure returns 1" "1" "$?"
+case "$VERIFY_LOG" in *"530"*"1033"*) check "verify logs last status/body" "yes" "yes" ;;
+    *) check "verify logs last status/body" "yes" "no: $VERIFY_LOG" ;; esac
+sleep 0.1 & DEAD_PID=$!; wait "$DEAD_PID" 2>/dev/null
+_verify_tunnel_endpoint "https://x.trycloudflare.com" 10 "$DEAD_PID" >/dev/null 2>&1
+check "verify aborts if tunnel process died" "1" "$?"
+grep -q 'TUNNEL_VERIFY_ATTEMPTS:-45' scripts/tunnel_start.sh
+check "tunnel start verifies patiently, not 15 tries" "0" "$?"
+
 [ "$FAIL" -eq 0 ] && echo "ALL TUNNEL TESTS PASSED" || echo "SOME TESTS FAILED"
 exit "$FAIL"
