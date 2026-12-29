@@ -114,7 +114,7 @@ run_tunnel_watchdog() {
         fi
         local restarted=0 type
         for type in $order; do
-            if try_one_tunnel "$type"; then
+            if try_tunnel_type "$type"; then
                 tunnel_pid="$TUNNEL_PID"
                 active_type="$ACTIVE_TUNNEL"
                 echo ""
