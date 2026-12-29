@@ -61,5 +61,18 @@ TUNNEL="trycloudflare" ALL_TUNNELS=false start_tunnels 2>/dev/null
 check "default trycloudflare still works" "trycloudflare" "$ACTIVE_TUNNEL"
 _kill_tunnel_pid "$TUNNEL_PID"
 
+# ── Model status must never kill the launcher (set -e regression) ──
+# In strata mode no Ollama server runs, so `ollama ps` fails; the old
+# show_model_status propagated that failure and the cell stopped at
+# "Checking model status". It must check Strata /v1/models instead
+# and always return 0, even when Strata is unreachable.
+source scripts/tunnel_healthcheck.sh
+( set -e; ENGINE=strata STRATA_BASE_URL=http://127.0.0.1:9 MODEL_NAME=qwen4-35b-a3b-compact show_model_status >/dev/null 2>&1; echo survived )
+check "strata status check never exits launcher" "0" "$?"
+( set -e; ENGINE=ollama show_model_status >/dev/null 2>&1; echo survived )
+check "ollama status check never exits launcher" "0" "$?"
+grep -q 'skipping zstd/Ollama' scripts/setup.sh
+check "setup skips Ollama install in strata mode" "0" "$?"
+
 [ "$FAIL" -eq 0 ] && echo "ALL TUNNEL TESTS PASSED" || echo "SOME TESTS FAILED"
 exit "$FAIL"
