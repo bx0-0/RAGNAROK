@@ -208,7 +208,9 @@ pkill -f "src.server" 2>/dev/null || true
 fuser -k "${PORT}/tcp" 2>/dev/null || true
 sleep 1
 
-python3 -m src > "${SERVER_LOG_FILE}" 2>&1 &
+# Detached (own session, no stdin) so interrupting/ending the
+# notebook cell does not kill the gateway with its process group.
+setsid nohup python3 -m src > "${SERVER_LOG_FILE}" 2>&1 < /dev/null &
 SERVER_PID=$!
 echo -e "  ${DIM}PID: ${YELLOW}${SERVER_PID}${NC}"
 
