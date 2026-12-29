@@ -43,12 +43,17 @@ _exec_cloudflared() {
     # never registers, so the printed URL never opens from outside.
     # 127.0.0.1 (not localhost) avoids an IPv6 ::1 origin miss when
     # the gateway binds IPv4 0.0.0.0 only.
-    ./cloudflared tunnel \
+    # setsid+nohup+closed stdin: survive the notebook cell ending /
+    # being interrupted (Kaggle kills the cell's process group; a
+    # plain `&` child dies with it and the URL goes dead outside
+    # even though it registered and local checks were 200).
+    setsid nohup ./cloudflared tunnel \
         --protocol "${CLOUDFLARED_PROTOCOL:-http2}" \
         --url "http://127.0.0.1:${port}" \
+        --http-host-header "127.0.0.1" \
         --metrics 127.0.0.1:8282 \
         --no-autoupdate \
-        > "${TUNNEL_LOG_FILE}" 2>&1 &
+        > "${TUNNEL_LOG_FILE}" 2>&1 < /dev/null &
 }
 
 # ── Has cloudflared actually registered with the edge? ──
@@ -186,26 +191,26 @@ _exec_tunnel_type() {
         pinggy)
             # No account. Free tunnels expire after 60 minutes and the
             # URL changes on every reconnect (watchdog republishes it).
-            ssh -p 443 -T \
+            setsid nohup ssh -p 443 -T \
                 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
                 -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
                 -R "0:localhost:${port}" free.pinggy.io \
-                > "${TUNNEL_LOG_FILE}" 2>&1 &
+                > "${TUNNEL_LOG_FILE}" 2>&1 < /dev/null &
             ;;
         localhost)
             # localhost.run, no account (nokey). Needs outbound TCP 22.
-            ssh -T \
+            setsid nohup ssh -T \
                 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
                 -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
                 -R "80:localhost:${port}" nokey@localhost.run \
-                > "${TUNNEL_LOG_FILE}" 2>&1 &
+                > "${TUNNEL_LOG_FILE}" 2>&1 < /dev/null &
             ;;
         bore)
             _ensure_bore || return 1
-            ./bore local "${port}" --to bore.pub \
-                > "${TUNNEL_LOG_FILE}" 2>&1 &
+            setsid nohup ./bore local "${port}" --to bore.pub \
+                > "${TUNNEL_LOG_FILE}" 2>&1 < /dev/null &
             ;;
         *)
             _exec_cloudflared "$port"
@@ -249,6 +254,49 @@ _write_url_file() {
     echo "$1" > "${URL_FILE}"
 }
 
+
+# ── Does the hostname exist in PUBLIC DNS? ──
+# Quick-tunnel names are provisioned asynchronously: cloudflared can
+# register and local origin checks can be 200 while the
+# *.trycloudflare.com record is still NXDOMAIN for the whole
+# internet (known provisioning delays), so the URL "does not open
+# from outside". The notebook resolver cannot tell us (it fails for
+# these names inside Kaggle either way), so ask public DNS-over-
+# HTTPS resolvers directly. Returns 0 = record exists, 1 = NXDOMAIN
+# / no answer (name not published), 2 = DoH unreachable (unknown).
+_public_dns_resolves() {
+    local host="$1" resp
+    resp=$(curl -s --connect-timeout 5 --max-time 10 \
+        -H 'accept: application/dns-json' \
+        "https://cloudflare-dns.com/dns-query?name=${host}&type=A" 2>/dev/null) || resp=""
+    if [ -z "$resp" ]; then
+        resp=$(curl -s --connect-timeout 5 --max-time 10 \
+            "https://dns.google/resolve?name=${host}&type=A" 2>/dev/null) || resp=""
+    fi
+    [ -n "$resp" ] || return 2
+    printf '%s' "$resp" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if d.get("Answer"):
+    sys.exit(0)
+sys.exit(1)
+'
+}
+
+# ── Surface origin-side errors from the tunnel log ──
+_tunnel_origin_errors() {
+    local lines
+    lines=$(grep -iE 'ERR|Unable to reach the origin|connection refused|Retrying connection' \
+        "${TUNNEL_LOG_FILE}" 2>/dev/null | tail -5 || true)
+    if [ -n "$lines" ]; then
+        echo "  ├─ tunnel log errors:" >&2
+        printf '%s\n' "$lines" | sed 's/^/  │   /' >&2
+    fi
+}
+
 # ── Verify the tunnel endpoint responds ──
 # trycloudflare hostnames often need well over 30s for DNS/edge
 # propagation after the URL is printed, even though the local server
@@ -288,11 +336,32 @@ _verify_tunnel_endpoint() {
         # though the tunnel is registered and fine from outside;
         # do not burn 90s proving that five times is enough.
         if [ "$dns_fails" -ge 5 ] && _tunnel_registered; then
-            echo "" >&2
-            echo "  ├─ ⚠️  Self-check cannot resolve ${url} inside this notebook," >&2
-            echo "  │   but cloudflared is registered; publishing for outside test." >&2
-            rm -f "$body_file" "$curl_err_file"
-            return 0
+            # Registered + local 200 is NOT proof the name exists
+            # outside: quick-tunnel DNS provisioning can lag or
+            # never land, leaving an NXDOMAIN URL. Ask public DNS.
+            local host="${url#https://}"; host="${host%%/*}"
+            _public_dns_resolves "$host"; local dns_rc=$?
+            if [ "$dns_rc" -eq 0 ]; then
+                echo "" >&2
+                echo "  ├─ ⚠️  Self-check cannot resolve ${url} inside this notebook," >&2
+                echo "  │   but public DNS has the record and cloudflared is registered." >&2
+                rm -f "$body_file" "$curl_err_file"
+                return 0
+            elif [ "$dns_rc" -eq 2 ]; then
+                echo "" >&2
+                echo "  ├─ ⚠️  Public DNS check unreachable; cloudflared is registered," >&2
+                echo "  │   publishing ${url} for outside test." >&2
+                rm -f "$body_file" "$curl_err_file"
+                return 0
+            fi
+            # NXDOMAIN in public DNS: keep waiting for provisioning
+            # until attempts run out, then fail so the caller falls
+            # back to pinggy/bore instead of publishing a dead URL.
+            if [ $((dns_fails % 10)) -eq 5 ]; then
+                echo "" >&2
+                echo "  ├─ ${host} not in public DNS yet (quick-tunnel provisioning); waiting..." >&2
+                echo -ne "  ├─ Verifying endpoint" >&2
+            fi
         fi
         body_snippet=$(head -c 160 "$body_file" 2>/dev/null | tr '\n\r' '  ' || true)
         last="GET ${url}${path} -> ${http_code:-000} (curl exit ${curl_rc}${curl_err:+: ${curl_err}})${body_snippet:+ body: ${body_snippet}}"
@@ -318,6 +387,14 @@ _verify_tunnel_endpoint() {
     # HTTP answer, the process is alive and cloudflared logged a
     # registered connection, accept with a loud warning instead of
     # killing a probably-working tunnel.
+    local final_host="${url#https://}"; final_host="${final_host%%/*}"
+    _public_dns_resolves "$final_host"; local final_dns_rc=$?
+    if [ "$final_dns_rc" -eq 1 ]; then
+        echo "  ├─ ❌ ${final_host} never appeared in public DNS; URL would not open from outside" >&2
+        _tunnel_origin_errors
+        rm -f "$body_file" "$curl_err_file"
+        return 1
+    fi
     if [ "$saw_http" -eq 0 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
        && _tunnel_registered "${TUNNEL_LOG_FILE}" 2>/dev/null; then
         echo "  ├─ ⚠️  Self-check could not reach ${url} from inside this notebook," >&2
